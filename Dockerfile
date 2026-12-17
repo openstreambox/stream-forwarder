@@ -1,19 +1,23 @@
 # syntax=docker/dockerfile:1
-# Ubuntu 24.04 with ffmpeg, GStreamer, x264 and SRT from its own packages.
-FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS base
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS ubuntu
 # SNAPSHOT=20261217T000000Z installs the packages as they were at that time. Slower, so it is off by default.
 ARG SNAPSHOT=
 ARG DEBIAN_FRONTEND=noninteractive
+
+# The server of the snapshots needs https, and the base image has no certificates. Only used while building.
+FROM ubuntu AS certificates
+RUN touch /ca.crt; [ -z "$SNAPSHOT" ] || { apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+    cp /etc/ssl/certs/ca-certificates.crt /ca.crt; }
+
+# Ubuntu 24.04 with ffmpeg, GStreamer, x264 and SRT from its own packages.
+FROM ubuntu AS base
 # Only needed for a screen, a desktop or speech. The packages that bring them along stay registered.
 COPY dpkg-excludes /etc/dpkg/dpkg.cfg.d/stream-forwarder
 # ca-certificates is for rtmps:// sources in adapt. iproute2, procps and python3 are for the scripts.
 # The Moblink streamer also calls `ip`, for one tunnel per relay.
-RUN set -eu; \
-    if [ -n "$SNAPSHOT" ]; then \
-      apt-get update; apt-get install -y --no-install-recommends ca-certificates; \
-    fi; \
-    apt-get update ${SNAPSHOT:+-S "$SNAPSHOT"}; \
-    apt-get install -y --no-install-recommends ${SNAPSHOT:+-S "$SNAPSHOT"} \
+RUN --mount=type=bind,from=certificates,source=/ca.crt,target=/run/ca.crt set -eu; \
+    apt-get update ${SNAPSHOT:+-S "$SNAPSHOT" -o Acquire::https::CaInfo=/run/ca.crt}; \
+    apt-get install -y --no-install-recommends ${SNAPSHOT:+-S "$SNAPSHOT" -o Acquire::https::CaInfo=/run/ca.crt} \
       ffmpeg libsrt1.5-gnutls \
       gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
       gstreamer1.0-libav \
@@ -22,7 +26,8 @@ RUN set -eu; \
       /var/log/alternatives.log
 
 FROM base AS belacoder
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config xz-utils \
+RUN apt-get update ${SNAPSHOT:+-S "$SNAPSHOT"} && \
+    apt-get install -y --no-install-recommends ${SNAPSHOT:+-S "$SNAPSHOT"} build-essential pkg-config xz-utils \
     libgnutls28-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libsrt-gnutls-dev nettle-dev
 ADD https://github.com/BELABOX/belacoder.git#6588b6bddc3e0aed2eefe9506423e6f6057370c3 /src/belacoder
 # passphrase: send with SRT_PASSPHRASE and exit on connection errors, so that the script can report them and try again.

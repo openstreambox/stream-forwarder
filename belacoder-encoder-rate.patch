@@ -1,3 +1,10 @@
+--- a/CHANGES
++++ b/CHANGES
+@@ -1,3 +1,4 @@
+ This is belacoder 6588b6b with changes that the BELABOX project did not make:
+ 2026-12-17: takes a passphrase from SRT_PASSPHRASE and exits when the receiver refuses the connection or can't be
+             reached, instead of trying again
++2026-12-17: writes every bitrate it asks the encoder for to /run/forwarder/encoder
 --- a/belacoder.c
 +++ b/belacoder.c
 @@ -294,6 +294,8 @@

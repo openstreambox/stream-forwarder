@@ -111,7 +111,8 @@ last error output. Both are only kept in memory.
 The base image, belacoder, srtla_send and the Moblink streamer are pinned. The Ubuntu packages that the Dockerfile adds
 are the current ones of 24.04, so a build later on gets their security updates. Those that are already in the base
 image, like dpkg and perl, only change with its digest. With `--build-arg SNAPSHOT=20261217T000000Z` the added packages
-are the ones of that moment, which makes a build repeatable but slower.
+are the ones of that moment, which makes a build repeatable but slower. Only the certificates for the snapshot server are
+fetched from the current package lists first, in a stage of their own that the image does not keep.
 
 `--target base` ends before the programs of other projects and has only the Ubuntu packages.
 

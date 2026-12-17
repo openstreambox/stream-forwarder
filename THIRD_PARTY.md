@@ -2,7 +2,7 @@
 
 | Program | Version | Licence | Where it comes from |
 |---|---|---|---|
-| [belacoder](https://github.com/BELABOX/belacoder), © BELABOX project | 6588b6b with the two patches in this repository | GPL-3.0-or-later | Built here |
+| [belacoder](https://github.com/BELABOX/belacoder), © BELABOX project | 6588b6b, changed on 17 December 2026 with the two patches in this repository | GPL-3.0-or-later | Built here |
 | [srtla_send](https://github.com/irlserver/srtla_send), © Thomas Lekanger | 4.2.0 | MIT | Release package of the project |
 | [moblink-streamer](https://github.com/datagutt/moblink-rust), © Thomas Lekanger | 1.1.0 | MIT | Release file of the project |
 | [SRT](https://github.com/Haivision/srt) (libsrt-gnutls), © Haivision | 1.5.3 | MPL-2.0 | Ubuntu 24.04 |
@@ -19,9 +19,10 @@ In the image:
 - `/usr/share/doc/<package>/copyright` for every Ubuntu package, with the full GPL and LGPL texts in
   `/usr/share/common-licenses/`
 - `/usr/share/doc/stream-forwarder/LICENSE` for belacoder and for the scripts of this repository
-- `/usr/share/doc/stream-forwarder/srtla_send.txt` and `moblink-streamer.txt` for these two and for the Rust crates
-  linked into them, as far as the programs name them. `notices.sh` makes both files. The Rust standard library (MIT or
-  Apache-2.0) and, in moblink-streamer, musl (MIT) are linked in too.
+- `/usr/share/doc/stream-forwarder/srtla_send.txt` and `moblink-streamer.txt` for these two and for everything linked into
+  them: the Rust crates, the Rust standard library and, in moblink-streamer, musl. `notices.sh` makes both files.
+  moblink-streamer 1.1.0 was released without a list of its exact dependencies. The crates that it names itself have the
+  right version there, the others the current one.
 
 ## Passing on an image
 
@@ -29,7 +30,7 @@ Building and running it yourself needs nothing of this. Whoever passes the image
 also has to offer:
 
 1. **The source of belacoder as it is in the image.** It is in `/usr/share/doc/stream-forwarder/belacoder-source.tar.xz`
-   together with the patches already applied, so it always goes along.
+   with the patches already applied, so it always goes along. The file `CHANGES` in there says what was changed and when.
 2. **The source of the Ubuntu packages under the GPL, the LGPL and the MPL**, in exactly the versions of the image and
    for as long as the image is offered. `sources.sh` collects them, about 1.4 GB. Put them next to the image, for example
    as a file of the same release. A link to Ubuntu alone isn't enough for programs that are only under version 2 of the
