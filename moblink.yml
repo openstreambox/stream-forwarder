@@ -1,0 +1,33 @@
+# Lets Moblink relays on the LAN add their connections to the stream:
+#   docker compose -f docker-compose.yml -f moblink.yml up -d
+# The container gets its own address on the LAN, so relays, tunnels and routing rules stay inside it.
+services:
+  forwarder:
+    network_mode: "" # takes back `host` from docker-compose.yml
+    user: root
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun]
+    environment:
+      MOBLINK: "on"
+      MOBLINK_PASSWORD: ${MOBLINK_PASSWORD:?MOBLINK_PASSWORD is required}
+      LAN_GATEWAY: ${LAN_GATEWAY:?LAN_GATEWAY is required}
+    networks:
+      lan:
+        ipv4_address: ${LAN_ADDRESS:?LAN_ADDRESS is required}
+        interface_name: eth0
+      host:
+        gw_priority: 1
+        interface_name: eth1
+    ports: ["127.0.0.1:9099:9099"]
+
+networks:
+  lan:
+    driver: macvlan
+    driver_opts:
+      parent: ${LAN_PARENT:?LAN_PARENT is required}
+    ipam:
+      config:
+        - subnet: ${LAN_SUBNET:?LAN_SUBNET is required}
+          gateway: ${LAN_GATEWAY:?LAN_GATEWAY is required}
+  # A macvlan container can't reach its own host over the LAN. This is the way to a media server there.
+  host: {}

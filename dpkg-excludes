@@ -1,0 +1,9 @@
+path-exclude=/usr/lib/*/libLLVM*
+path-exclude=/usr/lib/llvm-*
+path-exclude=/usr/lib/*/libgallium*
+path-exclude=/usr/lib/*/dri/*
+path-exclude=/usr/share/icons/*.svg
+path-exclude=/usr/share/icons/*.png
+path-exclude=/usr/share/icons/*/cursors/*
+path-exclude=/usr/share/iso-codes/*
+path-exclude=/usr/share/xml/iso-codes/*

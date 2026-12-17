@@ -1,0 +1,42 @@
+services:
+  forwarder: &forwarder
+    build: .
+    image: stream-forwarder:local
+    restart: unless-stopped
+    init: true
+    # Host network: the media server is at 127.0.0.1 and the stream leaves from the host's own addresses.
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /run/forwarder:mode=1777,size=16m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+    environment: &settings
+      STREAM: main
+      MODE: ${MODE:-}
+      SOURCE_URL: ${SOURCE_URL:-}
+      SRTLA_URL: ${SRTLA_URL:-}
+      SRT_URL: ${SRT_URL:-}
+      SECOND_ADDRESS: ${SECOND_ADDRESS:-}
+      LATENCY_MS: 2000
+      # Only for adapt
+      MAX_KBPS: 6000
+      MIN_KBPS: 1500
+      FPS: 60
+      PRESET: superfast
+
+  # Moving test picture with a tone, published where the real stream would be. Only runs when started by name.
+  test:
+    <<: *forwarder
+    profiles: [test]
+    restart: "no"
+    environment:
+      <<: *settings
+      # If the media server has a login of its own for publishers
+      PUBLISH_URL: ${PUBLISH_URL:-}
+    entrypoint: ["/bin/bash", "/usr/local/bin/test-picture.sh"]

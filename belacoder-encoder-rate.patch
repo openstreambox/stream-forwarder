@@ -1,0 +1,11 @@
+--- a/belacoder.c
++++ b/belacoder.c
+@@ -294,6 +294,8 @@
+     g_object_set (G_OBJECT(encoder), "bitrate", rounded_br / enc_bitrate_div, NULL);
+ 
+     debug("set bitrate to %d, internal value %d\n", rounded_br, cur_bitrate);
++    FILE *f = fopen("/run/forwarder/encoder.new", "w");
++    if (f) { fprintf(f, "%d\n", rounded_br); fclose(f); rename("/run/forwarder/encoder.new", "/run/forwarder/encoder"); }
+   }
+ }
+ 

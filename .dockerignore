@@ -1,0 +1,8 @@
+*
+!*.sh
+!metrics.py
+!*.patch
+!dpkg-excludes
+!LICENSE
+!THIRD_PARTY.md
+!notices

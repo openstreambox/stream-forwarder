@@ -1,0 +1,44 @@
+--- a/belacoder.c
++++ b/belacoder.c
+@@ -425,6 +425,13 @@
+     assert(ret == 0);
+   }
+
++  // From the environment, because arguments show up in the process list
++  char *passphrase = getenv("SRT_PASSPHRASE");
++  if (passphrase != NULL) {
++    ret = srt_setsockflag(sock, SRTO_PASSPHRASE, passphrase, strlen(passphrase));
++    if (ret != 0) return -4;
++  }
++
+   int32_t algo = 1;
+   ret = srt_setsockflag(sock, SRTO_RETRANSMITALGO, &algo, sizeof(algo));
+   assert(ret == 0);
+@@ -731,6 +738,15 @@
+           case SRT_REJX_FORBIDDEN:
+             reason = "invalid streamid";
+             break;
++          case SRT_REJ_BADSECRET:
++            fprintf(stderr, "The receiver expects a different passphrase\n");
++            exit(EXIT_FAILURE);
++          case SRT_REJ_UNSECURE:
++            fprintf(stderr, "Only one side has a passphrase, the sender or the receiver\n");
++            exit(EXIT_FAILURE);
++          case -4:
++            fprintf(stderr, "The passphrase needs 10 to 79 characters\n");
++            exit(EXIT_FAILURE);
+           case -1:
+             reason = "failed to resolve address";
+             break;
+@@ -741,8 +757,9 @@
+             reason = "unknown";
+             break;
+         }
+-        fprintf(stderr, "Failed to establish an SRT connection: %s. Retrying...\n", reason);
+-        usleep(500*1000);
++        // Leave retries to the wrapper script so errors reach docker logs and failed sockets don't accumulate.
++        fprintf(stderr, "Failed to establish an SRT connection: %s\n", reason);
++        exit(EXIT_FAILURE);
+       }
+     } while(ret_srt != 0);
+   }
