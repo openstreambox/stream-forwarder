@@ -102,9 +102,9 @@ container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to th
 ## Who can read the addresses
 
 Whoever can list the processes on the host can read the stream URLs and the Moblink password there, and the settings of
-the container with Docker. Only `adapt` keeps the passphrase out of the process list. It always encrypts with AES-128 and
-ignores `pbkeylen`. Inside the container, `/run/forwarder/pipeline` holds the source URL and `/run/forwarder/run.log` the
-last error output. Both are only kept in memory.
+the container with Docker. Only `adapt` keeps the passphrase out of the process list. With a passphrase it encrypts
+with AES-128 and ignores `pbkeylen`. Inside the container, `/run/forwarder/pipeline` holds the source URL and
+`/run/forwarder/run.log` the last error output, URLs included. Both are only kept in memory.
 
 ## Building
 
