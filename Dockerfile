@@ -34,6 +34,7 @@ RUN --mount=type=bind,from=certificates,source=/ca.crt,target=/run/ca.crt set -e
     rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/debconf/*-old /var/log/apt /var/log/dpkg.log \
       /var/log/alternatives.log
 COPY --from=secret-args /secret-args.so /usr/local/lib/
+COPY --chmod=644 hide.sh /usr/local/lib/
 
 FROM base AS belacoder
 RUN apt-get update ${SNAPSHOT:+-S "$SNAPSHOT"} && \

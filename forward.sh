@@ -36,6 +36,8 @@ fi
 [ "${list,,}" = none ] && list=
 read -ra additional <<< "${list//,/ }"
 bad_address=
+# read takes only the first line, so a value over several lines could hide a wrong entry.
+[[ $list == *$'\n'* ]] && bad_address=1
 for a in "${additional[@]}"; do
   [[ $a =~ $ipv4 ]] || bad_address=1
 done
@@ -302,26 +304,9 @@ route_to_source() {
   [[ $route != *" dev eth0 "* || $route == *" via "* ]] || ip route replace "$ip" via "$bridge" dev eth1
 }
 
-# Error output can repeat what the placeholders stand for. hide replaces it with *** before it is written anywhere.
-hide() {
-  local query=
-  [[ $SOURCE_URL == *\?* ]] && query=${SOURCE_URL#*\?}
-  SECRET_1=$SOURCE_URL SECRET_2=$query SECRET_3=$passphrase SECRET_4=$streamid SECRET_5=$streamid_raw LC_ALL=C awk '
-    BEGIN { for (i = 1; i <= 5; i++) if (ENVIRON["SECRET_" i] != "") secret[++n] = ENVIRON["SECRET_" i] }
-    {
-      line = $0
-      for (i = 1; i <= n; i++) {
-        out = ""
-        while (at = index(line, secret[i])) {
-          out = out substr(line, 1, at - 1) "***"
-          line = substr(line, at + length(secret[i]))
-        }
-        line = out line
-      }
-      print line
-      fflush()
-    }'
-}
+# Output can repeat what the placeholders stand for. hide replaces it with *** before it is written anywhere.
+# shellcheck source=hide.sh
+. /usr/local/lib/hide.sh
 
 run() {
   [ "$MOBLINK" = on ] && route_to_source
@@ -352,7 +337,9 @@ say "forwarding with $MODE, ${LATENCY_MS} ms SRT latency"
 last=
 while :; do
   start=$SECONDS
-  { run 2>&1 >&3 3>&- | hide > /run/forwarder/run.log; } 3>&1 &
+  # Errors go to run.log, the rest to docker logs, both through hide.
+  { { run 2>&1 >&3 3>&- | hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw" > /run/forwarder/run.log; } 3>&1 |
+    hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw"; } &
   wait $!
   ran=$((SECONDS - start))
   # One line per change. Lines with a URL are left out because a URL can hold a password.

@@ -110,8 +110,9 @@ container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to th
 
 ffmpeg and belacoder get the passphrase, the stream ID and the source URL in their environment, which only processes of
 the same user and root can read. The process list shows placeholders like `@@SECRET_PASSPHRASE@@` instead, and
-`secret-args.so` puts the values in before the programs start (`secret-args.c`). Their error output goes through a
-filter that replaces these values with `***`. Inside the container, `/run/forwarder/pipeline` holds the source URL and
+`secret-args.so` puts the values in before the programs start (`secret-args.c`). All their output goes through a
+filter (`hide.sh`) that replaces these values and the password parts of the source URL with `***`. The test picture
+gets its publish URL the same way. Inside the container, `/run/forwarder/pipeline` holds the source URL and
 `/run/forwarder/run.log` the last error output. Only the user of the container can read them, and both are only kept in
 memory.
 
@@ -128,8 +129,8 @@ image, like dpkg and perl, only change with its digest. With `--build-arg SNAPSH
 are the ones of that moment, which makes a build repeatable but slower. Only the certificates for the snapshot server are
 fetched from the current package lists first, in a stage of their own that the image does not keep.
 
-`--target base` ends before the programs of other projects and has only the Ubuntu packages and `secret-args.so`. It is
-published too, with `-base` after the tag.
+`--target base` ends before the programs of other projects and has only the Ubuntu packages, `secret-args.so` and
+`hide.sh`. It is published too, with `-base` after the tag.
 
 ## Checks and releases
 
