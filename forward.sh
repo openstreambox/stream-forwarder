@@ -323,6 +323,16 @@ if [[ $rest == *\?* ]]; then
   fi
 fi
 
+# Docker gives this container a new MAC address whenever it is created. The gateway keeps the old one for a further
+# address and answers into the void for about 15 s. A question about the gateway itself, asked from that address, tells
+# everyone on the LAN the new one. That needs no rights beyond NET_ADMIN, unlike arping.
+announce() {
+  ip neigh del "$LAN_GATEWAY" dev eth0
+  ip route replace "$LAN_GATEWAY" dev eth0 src "$1"
+  echo > "/dev/udp/$LAN_GATEWAY/9"
+  ip route del "$LAN_GATEWAY" dev eth0
+} 2> /dev/null
+
 case $MODE in
 off)
   say "switched off"
@@ -375,6 +385,7 @@ srtla | adapt)
         say "${shown:-$a in $addresses_field} is already in use on the LAN, going on without that line"
       else
         ip addr add "$a/32" dev eth0
+        announce "$a"
         free+=("$a") free_names+=("${line_names[i]}") free_weights+=("${line_weights[i]}")
       fi
     done
