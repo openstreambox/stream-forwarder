@@ -402,7 +402,16 @@ srtla | adapt)
   cp /run/forwarder/uplinks.new /run/forwarder/fixed.new
   mv /run/forwarder/fixed.new /run/forwarder/fixed
   mv /run/forwarder/uplinks.new /run/forwarder/uplinks
-  [ "$MOBLINK" = on ] && moblink.sh "$ip" "$port" &
+  if [ "$MOBLINK" = on ]; then
+    while :; do
+      moblink.sh "$ip" "$port"
+      say "moblink.sh ended ($?), starting it again"
+      # Its streamer can still be there and would keep the port. Process names are cut to 15 characters.
+      pkill -f '/moblink\.sh '
+      pkill -x moblink-streame
+      sleep 1
+    done &
+  fi
   while :; do
     srtla_send --mode classic --listen-addr 127.0.0.1 --conn-timeout-ms 15000 --metrics-bind "127.0.0.1:$LOCAL_PORT" \
       "$LOCAL_PORT" "$ip" "$port" /run/forwarder/uplinks
@@ -484,12 +493,21 @@ run() {
   fi
 }
 
+# Copies its input to run.log and starts that file again every 1000 lines. ffmpeg can complain about every packet for
+# hours, and a full /run/forwarder would end the metrics and keep new relays out.
+keep_log() {
+  awk -v log_file=/run/forwarder/run.log '
+    BEGIN { printf "" > log_file }
+    NR % 1000 == 0 { close(log_file); printf "" > log_file }
+    { print substr($0, 1, 1000) > log_file; fflush(log_file) }'
+}
+
 say "forwarding with $MODE, ${LATENCY_MS} ms SRT latency"
 last=
 while :; do
   start=$SECONDS
   # Errors go to run.log, the rest to docker logs, both through hide.
-  { { run 2>&1 >&3 3>&- | hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw" > /run/forwarder/run.log; } 3>&1 |
+  { { run 2>&1 >&3 3>&- | hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw" | keep_log; } 3>&1 |
     hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw"; } &
   wait $!
   ran=$((SECONDS - start))

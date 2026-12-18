@@ -1,8 +1,10 @@
 """Run with python3 -m unittest. Checks how forward.sh reads its settings, through its settings check."""
 
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from typing import ClassVar
@@ -212,6 +214,25 @@ class SettingsTest(unittest.TestCase):
             ("streamid=" + "a" * 513, "the stream ID in {} can't have more than 512 characters"),
         ]:
             self.assert_refused(said.format("t_srtla_url"), SRTLA_URL=address + options)
+
+
+class LogTest(unittest.TestCase):
+    def test_run_log_stays_small_and_ends_with_the_last_error(self):
+        script = (HERE / "forward.sh").read_text(encoding="utf-8")
+        [keep_log] = re.findall(r"^keep_log\(\) \{\n.*?^\}", script, re.MULTILINE | re.DOTALL)
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            function = keep_log.replace("/run/forwarder/run.log", str(log))
+            for lines, kept in [(0, 0), (1, 1), (999, 999), (1000, 1), (2500, 501)]:
+                with self.subTest(lines=lines):
+                    text = "".join(f"error {number} " + "x" * 2000 + "\n" for number in range(1, lines + 1))
+                    command = [BASH, "-c", f"{function}\nkeep_log"]
+                    subprocess.run(command, check=True, input=text, text=True, timeout=10)  # noqa: S603
+                    written = log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(written), kept)
+                    if kept:
+                        self.assertTrue(written[-1].startswith(f"error {lines} "))
+                        self.assertEqual(max(map(len, written)), 1000)
 
 
 if __name__ == "__main__":

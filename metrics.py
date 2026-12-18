@@ -365,11 +365,19 @@ def main():
     if check:
         return 0
     stream, server = Stream(), None
-    write_failed = False
+    write_failed = file_failed = False
     while True:
         Handler.text = stream.page()
-        (RUN / "metrics.new").write_text(Handler.text, encoding="utf-8")
-        (RUN / "metrics.new").replace(RUN / "metrics")
+        # Starting again would count from 0 again, so go on without the file.
+        try:
+            (RUN / "metrics.new").write_text(Handler.text, encoding="utf-8")
+            (RUN / "metrics.new").replace(RUN / "metrics")
+        except OSError as error:
+            if not file_failed:
+                print(f"Could not write the metrics file: {error.strerror}", file=sys.stderr)
+            file_failed = True
+        else:
+            file_failed = False
         if reports:
             try:
                 publish(reports, stream)
