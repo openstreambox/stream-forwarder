@@ -17,7 +17,12 @@ container sends one stream.
 
 ## Start
 
-There is no published image, so build it here. It is for amd64 only.
+The image is published as `ghcr.io/openstreambox/stream-forwarder`, for amd64 only. Every version has a dated tag,
+and the release of the same name in this repository has its source. `docker-compose.yml` builds the image here instead,
+from the same files.
+
+**For now the stream passphrases and stream IDs are visible in the process list of the host**, see
+[Who can read the addresses](#who-can-read-the-addresses). Moving them out of it is the next change.
 
 ```bash
 cp example.env .env && chmod 600 .env    # then enter the addresses
@@ -101,9 +106,11 @@ container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to th
 
 ## Who can read the addresses
 
-Whoever can list the processes on the host can read the stream URLs and the Moblink password there, and the settings of
-the container with Docker. Only `adapt` keeps the passphrase out of the process list. With a passphrase it encrypts
-with AES-128 and ignores `pbkeylen`. Inside the container, `/run/forwarder/pipeline` holds the source URL and
+Whoever can list the processes on the host can read the stream URLs there, with their passphrases and stream IDs, and
+the Moblink password. Whoever can use Docker can also read the settings of the container. Only `adapt` keeps the
+passphrase out of the process list. This is known and gets fixed next.
+
+With a passphrase `adapt` encrypts with AES-128 and ignores `pbkeylen`. Inside the container, `/run/forwarder/pipeline` holds the source URL and
 `/run/forwarder/run.log` the last error output, URLs included. Both are only kept in memory.
 
 ## Building
@@ -114,10 +121,12 @@ image, like dpkg and perl, only change with its digest. With `--build-arg SNAPSH
 are the ones of that moment, which makes a build repeatable but slower. Only the certificates for the snapshot server are
 fetched from the current package lists first, in a stage of their own that the image does not keep.
 
-`--target base` ends before the programs of other projects and has only the Ubuntu packages.
+`--target base` ends before the programs of other projects and has only the Ubuntu packages. It is published too, with
+`-base` after the tag.
 
 ## Licence
 
 The scripts and patches in this repository are GPL-3.0-or-later, see [LICENSE](LICENSE). The image has programs of other
 projects with their own licences. [THIRD_PARTY.md](THIRD_PARTY.md) lists them and says what has to go along with an
-image that you pass on.
+image that you pass on. For every published version, its release in this repository has that source: the Ubuntu source
+packages in exactly the versions of the image, the source of belacoder as it was built and the notices.

@@ -11,6 +11,7 @@ RUN touch /ca.crt; [ -z "$SNAPSHOT" ] || { apt-get update && apt-get install -y 
 
 # Ubuntu 24.04 with ffmpeg, GStreamer, x264 and SRT from its own packages.
 FROM ubuntu AS base
+LABEL org.opencontainers.image.source=https://github.com/openstreambox/stream-forwarder
 # Only needed for a screen, a desktop or speech. The packages that bring them along stay registered.
 COPY dpkg-excludes /etc/dpkg/dpkg.cfg.d/stream-forwarder
 # ca-certificates is for rtmps:// sources in adapt. iproute2, procps and python3 are for the scripts.
