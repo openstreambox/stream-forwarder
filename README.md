@@ -2,7 +2,7 @@
 
 Reads one RTMP stream, for example from OBS over a media server like MediaMTX, and sends it on to an SRT or SRTLA
 receiver over all lines at once. A stream keeps running when one line stalls, as long as the others have room for it. A
-line is the usual internet connection, a second one if there is one, and the modem of every
+line is the usual internet connection, any further connection of the host, and the modem of every
 [Moblink](https://github.com/datagutt/moblink-rust) relay on the LAN.
 
 The forwarder reads the media server like any other viewer. If it stops, the connection from OBS carries on. One
@@ -48,7 +48,7 @@ All settings are environment variables.
 | `SOURCE_URL` | required | `rtmp://host:port/path`, with `?user=…&pass=…` if the media server asks for a login |
 | `SRT_URL` | | `srt://host:port?streamid=…&passphrase=…`, for `srt` |
 | `SRTLA_URL` | | `srtla://host:port?streamid=…&passphrase=…`, for `srtla` and `adapt` |
-| `SECOND_ADDRESS` | `none` | Another address of this host or container, which the network sends out over a second line |
+| `ADDITIONAL_ADDRESSES` | `none` | More addresses of this host or container, separated by commas, one for each further line |
 | `LATENCY_MS` | `2000` | SRT latency. Longer outages are covered, with more delay |
 | `ADAPT_LATENCY_MS` | `LATENCY_MS` | The same, only for `adapt` |
 | `MAX_KBPS`, `MIN_KBPS` | `6000`, `1500` | Only for `adapt`: highest and lowest video bitrate |
@@ -57,7 +57,7 @@ All settings are environment variables.
 | `METRICS_PORT` | `9099` | Port of the metrics, different for every stream in the same network |
 | `MOBLINK` | `off` | `on` takes in Moblink relays, see below |
 | `MOBLINK_PASSWORD`, `LAN_GATEWAY` | | Only with `MOBLINK=on` |
-| `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. The main line has the weight 10, the second line 1 |
+| `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. The main line has the weight 10, every further line 1 |
 
 If a setting can't work, nothing is sent and the log names it with the name of the stream in front: `main_srtla_url` is
 the `SRTLA_URL` of the stream `main`. The value itself is never printed. This checks the settings without starting:
@@ -72,11 +72,16 @@ passphrase has 10 to 79 characters and can't contain `+`, `%` or `&`. If `pbkeyl
 
 If the receiver stops answering and its name leads to a new address, the stream starts again there by itself.
 
-## Second line
+## Further lines
 
-The network has to send traffic from `SECOND_ADDRESS` out over the second line. That line carries about 1 % of the
-stream until the main line has trouble, then up to all of it, and parts of it more than once. In `srtla` it therefore
-needs more upload than the bitrate of the stream: about twice as much with a latency of 2000, about 1.25 times with 3000.
+The network has to send traffic from each address in `ADDITIONAL_ADDRESSES` out over its own line. These lines carry
+about 1 % of the stream until the main line has trouble, then up to all of it, and parts of it more than once. In
+`srtla` a line that has to stand in alone therefore needs more upload than the bitrate of the stream: about twice as
+much with a latency of 2000, about 1.25 times with 3000.
+
+An address that is listed twice or is the one of the main line is used once. If one entry isn't an IPv4 address, nothing
+is sent and the log says so. `SECOND_ADDRESS`, the old name for a single further line, still works while
+`ADDITIONAL_ADDRESSES` is empty.
 
 ## When the lines are weaker than the stream
 
