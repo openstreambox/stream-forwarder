@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import metrics
-from reports import IDLE, INVALID, STALLED, UNAVAILABLE, Line, Reports, VALID_FOR_MS
+from reports import IDLE, INVALID, STALLED, UNAVAILABLE, VALID_FOR_MS, Line, Reports
 
 if os.environ.get("STREAM_STATUS_TOOLS"):
     sys.path.insert(0, os.environ["STREAM_STATUS_TOOLS"])
@@ -81,8 +81,11 @@ class ReportsTest(unittest.TestCase):
         self.assertEqual(finding(self.sample(12, sent=50), STALLED)["status"], "cleared")
 
     def test_component_jobs_match_mode(self):
-        for mode, jobs in [("srt", ["forward"]), ("srtla", ["forward", "bond", "links.use"]),
-                           ("adapt", ["forward", "bond", "links.use", "encode"])]:
+        for mode, jobs in [
+            ("srt", ["forward"]),
+            ("srtla", ["forward", "bond", "links.use"]),
+            ("adapt", ["forward", "bond", "links.use", "encode"]),
+        ]:
             descriptor = Reports("test-id", mode, moblink=True, input_protocol="rtmps").descriptor
             self.assertEqual([j["job"] for j in descriptor["jobs"]], jobs)
             ports = descriptor["jobs"][0]["ports"]
@@ -91,8 +94,10 @@ class ReportsTest(unittest.TestCase):
 
     def test_only_new_acknowledgements_mean_live(self):
         self.reports = Reports("test-id", "adapt")
+
         def observe(t, count):
             return self.sample(t, lines={"main": None if count is None else Line(True, 6000, count)})
+
         self.assertEqual(observe(0, 100)["live"]["state"], "unknown")
         live = observe(2, 101)
         self.assertEqual(live["live"]["state"], "live")
@@ -109,6 +114,7 @@ class ReportsTest(unittest.TestCase):
         def observe(t, up):
             line = None if up is None else Line(up, 0, 0)
             return self.sample(t, lines={"main": Line(True, 3000, t), "second": line})
+
         for t in (0, 2, 4):
             self.assertFalse(observe(t, False)["findings"])
             self.assertEqual(self.state["ports"][-1], {"port": "links", "state": "up"})
@@ -126,6 +132,7 @@ class ReportsTest(unittest.TestCase):
         def observe(t, bits=1024, main=3000):
             other = None if bits is None else Line(True, bits, 0)
             return self.sample(t, lines={"main": Line(True, main, t), "second": other})
+
         for t in range(0, 22, 2):
             self.assertFalse(observe(t, main=1024)["findings"])
         for t in range(22, 38, 2):
@@ -137,8 +144,10 @@ class ReportsTest(unittest.TestCase):
         idle = finding(status, IDLE)
         self.assertEqual(idle["severity"], "info")
         self.assertIs(idle["still_live"], True)
-        self.assertEqual({e["key"]: e["value"] for e in idle["evidence"]},
-                         {"link.tx_rate": 1024, "link.quiet_ms": 20000, "bond.carrying_links": 1})
+        self.assertEqual(
+            {e["key"]: e["value"] for e in idle["evidence"]},
+            {"link.tx_rate": 1024, "link.quiet_ms": 20000, "bond.carrying_links": 1},
+        )
         self.assertEqual(finding(observe(62, 1800), IDLE)["since"], idle["since"])
         self.assertEqual(finding(observe(64, None), IDLE)["status"], "unknown")
         self.assertEqual(finding(observe(66), IDLE)["status"], "active")
@@ -191,8 +200,13 @@ class IntegrationTest(unittest.TestCase):
                 metrics.report_settings()
 
     def test_one_scrape_privacy_and_line_identity(self):
-        os.environ.update(STREAM_STATUS_ID="forwarder-test", STREAM="private-stream", MOBLINK="on",
-                          SOURCE_URL="rtmps://media.example/private?pass=secret", SRTLA_URL="srtla://host:5000")
+        os.environ.update(
+            STREAM_STATUS_ID="forwarder-test",
+            STREAM="private-stream",
+            MOBLINK="on",
+            SOURCE_URL="rtmps://media.example/private?pass=secret",
+            SRTLA_URL="srtla://host:5000",
+        )
         reports, token = metrics.report_settings()
         self.assertFalse(token)
         stream = metrics.Stream()
@@ -230,9 +244,11 @@ class IntegrationTest(unittest.TestCase):
         with patch("http.client.HTTPConnection") as connect:
             response = connect.return_value.getresponse.return_value
             response.status = 200
-            response.read.return_value = b'srtla_send_link_up{ip="192.0.2.1"} 1\n' \
-                                         b'srtla_send_link_bitrate_bytes_per_second{ip="192.0.2.1"} NaN\n' \
-                                         b'srtla_send_link_rtt_ms{ip="192.0.2.1"} broken\n'
+            response.read.return_value = (
+                b'srtla_send_link_up{ip="192.0.2.1"} 1\n'
+                b'srtla_send_link_bitrate_bytes_per_second{ip="192.0.2.1"} NaN\n'
+                b'srtla_send_link_rtt_ms{ip="192.0.2.1"} broken\n'
+            )
             stream.page()
             self.assertEqual(stream.observed, {"main": None})
             response.status = 503

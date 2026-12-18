@@ -26,8 +26,8 @@ RUN = Path("/run/forwarder")
 MODE = os.environ.get("MODE", "")
 if MODE not in ("off", "srt", "srtla", "adapt"):
     MODE = "invalid"
-METRICS_PORT = int(os.environ.get("METRICS_PORT", 9099))
-SRTLA_PORT = int(os.environ.get("LOCAL_PORT", 6000))
+METRICS_PORT = int(os.environ.get("METRICS_PORT", "9099"))
+SRTLA_PORT = int(os.environ.get("LOCAL_PORT", "6000"))
 OFF, NOT_SENDING, SENDING, WRONG_SETTING = range(4)
 
 HELP = {
@@ -59,7 +59,7 @@ def read_number(name):
 
 def links():
     """What srtla_send reports, as {address: {metric: value}}."""
-    found = defaultdict(dict)
+    found: defaultdict[str, dict[str, float]] = defaultdict(dict)
     connection = http.client.HTTPConnection("127.0.0.1", SRTLA_PORT, timeout=1)
     try:
         connection.request("GET", "/metrics")
@@ -106,7 +106,7 @@ class Stream:
         # What the receiver confirmed or ffmpeg sent, and when that last grew
         self.counter, self.grew = 0, float("-inf")
         self.totals = Totals()
-        self.history = deque()
+        self.history: deque[tuple[float, int]] = deque()
         self.sent = None
         self.observed = {}
         # Keep each Moblink tunnel's label stable while that tunnel exists so removing an earlier duplicate
@@ -117,7 +117,9 @@ class Stream:
     def lines(self):
         """Address, Prometheus label and anonymous report ID of each line."""
         names = itertools.chain(["main", "second"], (f"line {n}" for n in itertools.count(3)))
-        fixed = [(line.split()[0], name) for line, name in zip(read("fixed").splitlines(), names) if line.split()]
+        # names never ends
+        pairs = zip(read("fixed").splitlines(), names, strict=False)
+        fixed = [(line.split()[0], name) for line, name in pairs if line.split()]
         used = {name for _, name in fixed}
 
         relays = re.findall(r"^(\S+) (mob\d+-(.*))", read("relays"), re.M)
@@ -224,10 +226,9 @@ class Stream:
     def page(self):
         metrics = defaultdict(list, mode=[f'{{mode="{MODE}"}} 1'])
         for metric, value, line in self.samples():
-            if metric.endswith("bits_per_second"):
-                value = int(value)
+            shown = int(value) if metric.endswith("bits_per_second") else value
             label = f'{{line="{line}"}}' if line is not None else ""
-            metrics[metric].append(f"{label} {value:.15g}")
+            metrics[metric].append(f"{label} {shown:.15g}")
         text = ""
         for metric, values in sorted(metrics.items()):
             name = f"stream_forwarder_{metric}"
@@ -279,8 +280,8 @@ def publish(reports, stream):
 class Handler(http.server.BaseHTTPRequestHandler):
     timeout = 5
     text = ""
-    token = None
-    reports = None
+    token: str | None = None
+    reports: tuple[float, dict[str, bytes]] | None = None
 
     def do_GET(self):
         path = self.path.partition("?")[0]

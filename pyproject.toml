@@ -1,0 +1,34 @@
+# Not a Python package. This pins the checks that .github/workflows/ci.yml runs, with their hashes in uv.lock.
+[project]
+name = "stream-forwarder"
+version = "0"
+requires-python = ">=3.12"
+
+[dependency-groups]
+check = [
+  "actionlint-py==1.7.12.25",
+  "mypy==2.5.0",
+  "ruff==0.17.8",
+  "shellcheck-py==0.12.0.1",
+  "zizmor==1.33.1",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "PL", "RUF"]
+# Magic values and argument counts are judged in review
+ignore = ["PLR2004", "PLR0913", "PLR0917"]
+
+[tool.mypy]
+files = ["metrics.py", "reports.py"]
+python_version = "3.12"
+check_untyped_defs = true
+strict_equality = true
+warn_unreachable = true
+warn_redundant_casts = true
+warn_unused_ignores = true
