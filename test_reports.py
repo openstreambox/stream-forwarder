@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -169,6 +170,20 @@ class ReportsTest(unittest.TestCase):
         self.assertFalse(any(f["code"] == UNAVAILABLE for f in stepped["findings"]))
         self.assertEqual(finding(stepped, STALLED)["status"], "cleared")
 
+    def test_named_lines_carry_a_label(self):
+        lines = {"main": Line(True, 4096, 1), "second": Line(False, 0, 1), "line-3": Line(True, 4096, 1)}
+        self.reports.documents(0, 1700000000, False, None, lines, {"second": "cell-a"})
+        lines = {"main": Line(True, 4096, 2), "second": Line(False, 0, 1), "line-3": Line(True, 4096, 2)}
+        pages = self.reports.documents(10, 1700000010, False, None, lines, {"second": "cell-a"})
+        status = pages["status.json"]
+        if stream_status:
+            self.assertEqual(stream_status.validate(status), [])
+        subjects = {c["subject"]["id"]: c["subject"] for c in status["checked"]}
+        self.assertEqual(subjects["second"], {"kind": "link", "id": "second", "label": "cell-a"})
+        self.assertEqual(subjects["main"], {"kind": "link", "id": "main"})
+        self.assertEqual(subjects["line-3"], {"kind": "link", "id": "line-3"})
+        self.assertEqual(finding(status, UNAVAILABLE)["subject"], subjects["second"])
+
 
 class IntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -239,6 +254,34 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(pages["status.json"]["live"]["state"], "live")
         for private in ["192.0.2.", "private", "Phone", "mob2", "secret", "://", "media.example"]:
             self.assertNotIn(private, json.dumps(pages))
+
+    def test_names_label_lines_but_not_report_ids(self):
+        os.environ["STREAM_STATUS_ID"] = "forwarder-test"
+        reports, _ = metrics.report_settings()
+        stream = metrics.Stream()
+        hostile = ['x"} 1', "a{b", "a=b", "\\n", "123", "Main", "second", "cell-a", "x" * 33]
+        addresses = [f"192.0.2.{n}" for n in range(1, 4 + len(hostile))]
+        (self.run_dir / "fixed").write_text("".join(f"{a} 1\n" for a in addresses))
+        # The main line never takes a name, the second has one, the third none, then names that can't be labels
+        (self.run_dir / "names").write_text("\n".join(["evil", "cell-a", "", *hostile]) + "\n")
+        (self.run_dir / "relays").write_text("192.0.2.99 mob1-cell-a\n")
+        link = {"up": 1, "stall_gated": 0, "bitrate_bytes_per_second": 256, "srtla_ack_entries_total": 9}
+        with patch.object(metrics, "links", return_value=dict.fromkeys([*addresses, "192.0.2.99"], link)):
+            text = stream.page()
+            metrics.publish(reports, stream)
+        lines = re.findall(r'^stream_forwarder_line_up\{line="([^"]*)"\} 1$', text, re.M)
+        defaults = [f"line {n}" for n in range(4, 4 + len(hostile))]
+        self.assertEqual(lines, ["main", "cell-a", "line 3", *defaults, "cell-a 2"])
+        self.assertEqual(text.count("\n"), len(text.splitlines()))
+        self.assertEqual(len(re.findall(r"^stream_forwarder_line_up", text, re.M)), len(lines))
+        status = json.loads((self.run_dir / "status" / "status.json").read_text())
+        subjects = [c["subject"] for c in status["checked"] if c["subject"]["kind"] == "link"]
+        ids = ["main", "second", "line-3", *(d.replace(" ", "-") for d in defaults), "relay-1"]
+        self.assertEqual([subject["id"] for subject in subjects], ids)
+        self.assertEqual([subject.get("label") for subject in subjects], [None, "cell-a", *[None] * (len(ids) - 2)])
+        for name in [*hostile[:4], "evil", "Main", "x" * 33]:
+            self.assertNotIn(name, text)
+            self.assertNotIn(json.dumps(name)[1:-1], json.dumps(status))
 
     def test_partial_or_failed_scrape_is_unknown(self):
         (self.run_dir / "fixed").write_text("192.0.2.1 10\n")

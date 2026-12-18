@@ -4,8 +4,8 @@
 #   MODE=srt    sends to SRT_URL over one line, not re-encoded
 #   MODE=srtla  sends to SRTLA_URL over all lines at once, not re-encoded
 #   MODE=adapt  like srtla, but encoded again by belacoder, which lowers the bitrate while the lines are weak
-# The main line is the address this container or host sends from anyway. ADDITIONAL_ADDRESSES has one address per
-# further line.
+# The main line is the address this container or host sends from anyway. ADDITIONAL_ADDRESSES has one entry per
+# further line: its address, optionally a name and a weight.
 # MOBLINK=on adds the connections of Moblink relays on the LAN to srtla and adapt while they are there.
 set -u
 : "${STREAM:?}" "${MODE:=}" "${SOURCE_URL:=}" "${SRTLA_URL:=}" "${SRT_URL:=}" "${MOBLINK:=off}"
@@ -29,21 +29,58 @@ fi
 number='(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])'
 ipv4="^$number(\\.$number){3}$"
 
-# Separated by commas or spaces. SECOND_ADDRESS is the old name and still counts while ADDITIONAL_ADDRESSES is empty.
+# Entries separated by commas, each "address [name] [weight]". An address also starts a new entry, so lists of bare
+# addresses separated by spaces still work. SECOND_ADDRESS is the old name and still counts while ADDITIONAL_ADDRESSES
+# is empty.
 addresses_field=${STREAM}_additional_addresses
 list=$ADDITIONAL_ADDRESSES
 if [ -z "$list" ] && [ -n "$SECOND_ADDRESS" ]; then
   list=$SECOND_ADDRESS addresses_field=${STREAM}_second_address
 fi
 [ "${list,,}" = none ] && list=
-read -ra additional <<< "${list//,/ }"
-bad_address=
-# read takes only the first line, so a value over several lines could hide a wrong entry.
-[[ $list == *$'\n'* ]] && bad_address=1
-for a in "${additional[@]}"; do
-  [[ $a =~ $ipv4 ]] || bad_address=1
-done
-
+additional=() names=() weights=()
+# wrong_lines: says what is wrong with the list, never what is in it. Fills additional, names and weights.
+wrong_lines() {
+  local chunk token n=0 field taken=' main second '
+  local -a chunks tokens
+  # read takes only the first line, so a value over several lines could hide a wrong entry.
+  if [[ $list == *$'\n'* ]]; then
+    echo "$addresses_field has to be on one line"
+    return
+  fi
+  IFS=, read -ra chunks <<< "$list"
+  for chunk in "${chunks[@]}"; do
+    read -ra tokens <<< "$chunk"
+    field=
+    for token in "${tokens[@]}"; do
+      if [[ $token =~ $ipv4 ]]; then
+        n=$((n + 1)) field=name
+        additional+=("$token") names+=("") weights+=(1)
+      elif [ -z "$field" ]; then
+        echo "entry $((n + 1)) in $addresses_field has to start with an IPv4 address"
+        return
+      elif [[ $token =~ ^[0-9.+-]+$ ]] && [ "$field" != none ]; then
+        if ! [[ $token =~ ^([1-9]|10)$ ]]; then
+          echo "the weight of entry $n in $addresses_field has to be a whole number from 1 to 10"
+          return
+        fi
+        weights[-1]=$token field=none
+      elif [ "$field" != name ]; then
+        echo "entry $n in $addresses_field has to look like: address name weight"
+        return
+      elif ! [[ $token =~ ^[A-Za-z0-9._-]{1,32}$ && $token == *[A-Za-z]* ]]; then
+        echo "the name of entry $n in $addresses_field has to have 1 to 32 letters, digits, dots, underscores or" \
+          "hyphens, at least one of them a letter"
+        return
+      elif [[ $taken == *" ${token,,} "* ]]; then
+        echo "the name of entry $n in $addresses_field is taken: every name only once, and not main or second"
+        return
+      else
+        names[-1]=$token field=weight taken+="${token,,} "
+      fi
+    done
+  done
+}
 # wrong_host FIELD URL: says what can't be a host or a port in there, fails if both can
 wrong_host() {
   [[ $2 =~ ^[a-z]+://([^:/?]+)(:([0-9]+))? ]]
@@ -115,8 +152,8 @@ wrong_setting() {
     echo "${STREAM}_source_url has to look like rtmp://host:port/path, without spaces"
   elif wrong_host "${STREAM}_source_url" "$SOURCE_URL"; then
     return
-  elif [ "$MODE" != srt ] && [ -n "$bad_address" ]; then
-    echo "$addresses_field has to be IPv4 addresses, separated by commas, or none"
+  elif [ "$MODE" != srt ]; then
+    wrong_lines
   fi
 }
 
@@ -221,35 +258,59 @@ srtla | adapt)
     sleep 2
   done
   # Each address once, written the way ip writes it (192.0.2.07 is 192.0.2.7), and not the main line again.
-  lines=()
-  for a in "${additional[@]}"; do
-    IFS=. read -r b1 b2 b3 b4 <<< "$a"
+  wrong_lines > /dev/null
+  lines=() line_names=() line_weights=()
+  for i in "${!additional[@]}"; do
+    IFS=. read -r b1 b2 b3 b4 <<< "${additional[i]}"
     a=$((10#$b1)).$((10#$b2)).$((10#$b3)).$((10#$b4))
+    shown="${names[i]:+${names[i]} ($a)}"
+    shown=${shown:-$a in $addresses_field}
     if [ "$a" = "$main" ]; then
-      say "$addresses_field has the address of the main line, going on without it there"
-    elif [[ " ${lines[*]} " != *" $a "* ]]; then
-      lines+=("$a")
+      say "$shown has the address of the main line, going on without it there"
+    elif [[ " ${lines[*]} " == *" $a "* ]]; then
+      say "$shown is listed twice, going on with its first entry"
+    else
+      lines+=("$a") line_names+=("${names[i]}") line_weights+=("${weights[i]}")
     fi
   done
   if [ "$MOBLINK" = on ]; then
     # Docker doesn't know about these addresses. If someone answers there, taking it would cut them off.
-    free=()
-    for a in "${lines[@]}"; do
+    free=() free_names=() free_weights=()
+    for i in "${!lines[@]}"; do
+      a=${lines[i]}
       for _ in 1 2 3; do
         echo > "/dev/udp/$a/9" || true
         sleep 1
       done 2> /dev/null
       if [[ $(ip neigh show "$a" dev eth0) == *lladdr* ]]; then
-        say "$a in $addresses_field is already in use on the LAN, going on without that line"
+        shown="${line_names[i]:+${line_names[i]} ($a)}"
+        say "${shown:-$a in $addresses_field} is already in use on the LAN, going on without that line"
       else
         ip addr add "$a/32" dev eth0
-        free+=("$a")
+        free+=("$a") free_names+=("${line_names[i]}") free_weights+=("${line_weights[i]}")
       fi
     done
-    lines=("${free[@]}")
+    lines=("${free[@]}") line_names=("${free_names[@]}") line_weights=("${free_weights[@]}")
   fi
-  # One line per uplink: address and weight. The further lines hardly carry anything until the main line has trouble.
-  printf '%s\n' "$main 10" "${lines[@]/%/ 1}" > /run/forwarder/uplinks.new
+  # One line per uplink: address and weight. srtla_send skips a line with more, so the names go to a file of their own,
+  # for metrics.py. With the usual weights the further lines hardly carry anything until the main line has trouble.
+  {
+    echo "$main 10"
+    for i in "${!lines[@]}"; do echo "${lines[i]} ${line_weights[i]}"; done
+  } > /run/forwarder/uplinks.new
+  printf '%s\n' "" "${line_names[@]}" > /run/forwarder/names.new
+  mv /run/forwarder/names.new /run/forwarder/names
+  # So the addresses in the messages of srtla_send can be told apart by name
+  shown="main $main weight 10"
+  for i in "${!lines[@]}"; do
+    name=${line_names[i]}
+    if [ -z "$name" ]; then
+      name="line $((i + 2))"
+      [ "$i" = 0 ] && name=second
+    fi
+    shown+=", $name ${lines[i]} weight ${line_weights[i]}"
+  done
+  say "lines: $shown"
   cp /run/forwarder/uplinks.new /run/forwarder/fixed.new
   mv /run/forwarder/fixed.new /run/forwarder/fixed
   mv /run/forwarder/uplinks.new /run/forwarder/uplinks

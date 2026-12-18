@@ -1,4 +1,4 @@
-"""Read-only reports from one forwarder. Only opaque line IDs and measurements enter here."""
+"""Read-only reports from one forwarder. Only opaque line IDs, the names given to lines and measurements enter here."""
 
 import datetime
 import secrets
@@ -136,11 +136,13 @@ class Reports:
             evidence.append({"key": "link.quiet_ms", "value": quiet, "unit": "ms"})
         return (IDLE, "info", "This line is connected and carrying very little.", evidence)
 
-    def checks(self, now, stamp, wrong, sending, lines):
+    def checks(self, now, stamp, wrong, sending, lines, labels):
         checked, current, unknown = [], {}, set()
 
         def check(kind, name, known, problem=None):
             subject = {"kind": kind, "id": name}
+            if name in labels:
+                subject["label"] = labels[name]
             state = "finding" if problem else "fine" if known else "unknown"
             checked.append({"subject": subject, "state": state, "as_of": stamp if known else None})
             if not known:
@@ -197,7 +199,7 @@ class Reports:
         self.expiry = {k: self.expiry.get(k, now + 300) for k, f in self.findings.items() if f["status"] == "cleared"}
         return list(self.findings.values())
 
-    def status(self, now, wall, wrong, sent, lines):
+    def status(self, now, wall, wrong, sent, lines, labels=None):
         """One stream-status v0 snapshot. Timeouts use monotonic time, timestamps use UTC."""
         stamp = timestamp(wall)
         stopped = wrong or self.mode == "off"
@@ -208,7 +210,7 @@ class Reports:
         if not self.live or self.live["state"] != live or (self.live["since"] or "") > stamp:
             self.live = {"state": live, "since": stamp if live != "unknown" else None}
         still_live = {"not_live": False, "live": True, "unknown": None}[live]
-        checked, current, unknown = self.checks(now, stamp, wrong, sending, lines)
+        checked, current, unknown = self.checks(now, stamp, wrong, sending, lines, labels or {})
         snapshot = {
             "format": "stream-status",
             "v": 0,
@@ -224,9 +226,10 @@ class Reports:
         self.seq += 1
         return snapshot, sending
 
-    def documents(self, now, wall, wrong, sent, lines):
+    def documents(self, now, wall, wrong, sent, lines, labels=None):
+        """labels: the name of each line ID that has one"""
         lines = self.registered(now, lines)
-        status, sending = self.status(now, wall, wrong, sent, lines)
+        status, sending = self.status(now, wall, wrong, sent, lines, labels)
         ports, routes = [], []
         if self.descriptor["jobs"]:
             out = "up" if sending else "down" if sending is False else "unknown"

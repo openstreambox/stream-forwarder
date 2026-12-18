@@ -48,7 +48,7 @@ All settings are environment variables.
 | `SOURCE_URL` | required | `rtmp://host:port/path`, with `?user=…&pass=…` if the media server asks for a login |
 | `SRT_URL` | | `srt://host:port?streamid=…&passphrase=…`, for `srt` |
 | `SRTLA_URL` | | `srtla://host:port?streamid=…&passphrase=…`, for `srtla` and `adapt` |
-| `ADDITIONAL_ADDRESSES` | `none` | More addresses of this host or container, separated by commas, one for each further line |
+| `ADDITIONAL_ADDRESSES` | `none` | One entry for each further line, separated by commas: `address [name] [weight]`, see [Further lines](#further-lines) |
 | `LATENCY_MS` | `2000` | SRT latency. Longer outages are covered, with more delay |
 | `ADAPT_LATENCY_MS` | `LATENCY_MS` | The same, only for `adapt` |
 | `MAX_KBPS`, `MIN_KBPS` | `6000`, `1500` | Only for `adapt`: highest and lowest video bitrate |
@@ -60,7 +60,7 @@ All settings are environment variables.
 | `STREAM_STATUS_TOKEN` | | Optional read token for the JSON endpoints, 64 lowercase hex digits |
 | `MOBLINK` | `off` | `on` takes in Moblink relays, see below |
 | `MOBLINK_PASSWORD`, `LAN_GATEWAY` | | Only with `MOBLINK=on` |
-| `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. The main line has the weight 10, every further line 1 |
+| `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. `MOBLINK_WEIGHT` is the weight of every relay |
 
 If a forwarding setting is invalid, the forwarder sends nothing. The log prefixes the setting with the stream name.
 For example, `main_srtla_url` is the `SRTLA_URL` of the stream `main`. The value itself is never printed.
@@ -115,7 +115,8 @@ camera picture or the platform. Missing measurements stay `unknown`.
 Each snapshot replaces the previous one. Within a `source.boot`, accept only increasing `source.seq` values.
 A repeat read of the same sample does not refresh it. Treat it as unknown after `valid_for_ms` (10 seconds)
 without a new sample. Cleared findings normally stay for five minutes. JSON identifies fixed lines as `main`, `second`,
-`line-3`, `line-4` and so on. Relays get numbered IDs. URLs, relay names and addresses stay out of the reports.
+`line-3`, `line-4` and so on. Relays get numbered IDs. A line with a name from `ADDITIONAL_ADDRESSES` carries it as
+`label`. URLs, relay names and addresses stay out of the reports.
 
 **HTTP is optional.** With only `STREAM_STATUS_ID` set, the reports stay in the container. To enable the three GETs
 on `METRICS_PORT`, set `STREAM_STATUS_TOKEN` in `.env` to the output of `openssl rand -hex 32` and recreate the
@@ -136,9 +137,26 @@ about 1 % of the stream until the main line has trouble, then up to all of it, a
 `srtla` a line that has to stand in alone therefore needs more upload than the bitrate of the stream: about twice as
 much with a latency of 2000, about 1.25 times with 3000.
 
-An address that is listed twice or is the one of the main line is used once. If one entry isn't an IPv4 address, nothing
-is sent and the log says so. `SECOND_ADDRESS`, the old name for a single further line, still works while
-`ADDITIONAL_ADDRESSES` is empty.
+Each entry is an address, optionally followed by a name and a weight:
+
+```bash
+ADDITIONAL_ADDRESSES=192.0.2.10 cell-a 3, 192.0.2.11 cell-b, 192.0.2.12
+```
+
+The name shows up in the log, as the `line` label in Prometheus and in the reports. It has 1 to 32 letters, digits,
+dots, underscores or hyphens, at least one of them a letter, and every name is used once. `main` and `second` are
+taken. Name the kind of uplink, like `cell-a` or `fiber`, and keep addresses and account names out of it. A line
+without a name is called `second`, `line 3` and so on, by its place in the list.
+
+The weight is a whole number from 1 to 10, 1 if it's missing. The main line always has 10. In `srtla` and `adapt`
+srtla_send prefers lines with a higher weight while their window is large, and ignores the weight once a line
+struggles. The forwarder prints every line with its name, address and weight when it starts.
+
+A new address also starts a new entry, so lists that only use spaces between addresses keep working. An address that
+is listed twice or is the one of the main line is used once. If one entry isn't an IPv4 address or has a wrong name or
+weight, nothing is sent and the log names the entry. The forwarder works over IPv4 only: the receiver needs an IPv4
+address (an A record, or an IPv4 address in the URL), and the extra lines are IPv4 addresses on the LAN.
+`SECOND_ADDRESS`, the old name for a single further line, still works while `ADDITIONAL_ADDRESSES` is empty.
 
 ## When the lines are weaker than the stream
 

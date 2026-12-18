@@ -44,6 +44,11 @@ HELP = {
 }
 
 
+def valid_name(name):
+    """What forward.sh lets through as the name of a further line."""
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]{1,32}", name)) and re.search("[A-Za-z]", name) is not None
+
+
 def read(name):
     try:
         return (RUN / name).read_text(encoding="utf-8", errors="replace")
@@ -109,25 +114,39 @@ class Stream:
         self.history: deque[tuple[float, int]] = deque()
         self.sent = None
         self.observed = {}
+        self.labels = {}
         # Keep each Moblink tunnel's label stable while that tunnel exists so removing an earlier duplicate
         # doesn't move another tunnel's traffic onto the departed relay's label in Grafana.
         self.relays = {}
         self.relay_number = itertools.count(1)
 
     def lines(self):
-        """Address, Prometheus label and anonymous report ID of each line."""
-        names = itertools.chain(["main", "second"], (f"line {n}" for n in itertools.count(3)))
-        # names never ends
-        pairs = zip(read("fixed").splitlines(), names, strict=False)
-        fixed = [(line.split()[0], name) for line, name in pairs if line.split()]
-        used = {name for _, name in fixed}
+        """Address, Prometheus label, anonymous report ID and name or None of each line.
+
+        The report ID stays the position of a fixed line, so its history keeps its key when it gets a name.
+        """
+        defaults = itertools.chain(["main", "second"], (f"line {n}" for n in itertools.count(3)))
+        # defaults never ends
+        pairs = zip(read("fixed").splitlines(), defaults, strict=False)
+        fixed = [(line.split()[0], default) for line, default in pairs if line.split()]
+        given = read("names").splitlines()
+        taken = {"main", "second"}
+        result = []
+        for n, (address, default) in enumerate(fixed):
+            name = given[n] if n < len(given) else ""
+            # forward.sh only writes names that pass. Anything else here can't become a label.
+            if n == 0 or not valid_name(name) or name.lower() in taken:
+                name = ""
+            else:
+                taken.add(name.lower())
+            result.append((address, name or default, default.replace(" ", "-"), name or None))
+        used = {label for _, label, _, _ in result}
 
         relays = re.findall(r"^(\S+) (mob\d+-(.*))", read("relays"), re.M)
         active = {(address, iface) for address, iface, _ in relays}
         self.relays = {key: names for key, names in self.relays.items() if key in active}
         used.update(label for label, _ in self.relays.values())
 
-        result = [(address, name, name.replace(" ", "-")) for address, name in fixed]
         for address, iface, raw_name in relays:
             key = (address, iface)
             if key not in self.relays:
@@ -139,7 +158,8 @@ class Stream:
                     label = f"{base} {n}"
                 self.relays[key] = label, f"relay-{next(self.relay_number)}"
                 used.add(label)
-            result.append((address, *self.relays[key]))
+            label, line_id = self.relays[key]
+            result.append((address, label, line_id, None))
         return result
 
     def count(self, now, counter):
@@ -152,7 +172,10 @@ class Stream:
         bitrate, samples = 0, []
         answer = links()
         self.observed = {}
-        for address, name, line_id in self.lines():
+        self.labels = {}
+        for address, name, line_id, label in self.lines():
+            if label:
+                self.labels[line_id] = label
             link = answer.get(address, {})
             bits = 8 * link.get("bitrate_bytes_per_second", 0)
             bitrate += bits
@@ -266,7 +289,8 @@ def report_settings():
 
 def publish(reports, stream):
     now = time.monotonic()
-    documents = reports.documents(now, time.time(), stream.state == WRONG_SETTING, stream.sent, stream.observed)
+    wrong = stream.state == WRONG_SETTING
+    documents = reports.documents(now, time.time(), wrong, stream.sent, stream.observed, stream.labels)
     pages = {name: (json.dumps(doc, separators=(",", ":")) + "\n").encode() for name, doc in documents.items()}
     Handler.reports = now, pages
     folder = RUN / "status"
