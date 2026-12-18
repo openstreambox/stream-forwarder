@@ -4,16 +4,20 @@
 #   MODE=srt    sends to SRT_URL over one line, not re-encoded
 #   MODE=srtla  sends to SRTLA_URL over all lines at once, not re-encoded
 #   MODE=adapt  like srtla, but encoded again by belacoder, which lowers the bitrate while the lines are weak
-# The main line is the address this container or host sends from anyway. SECOND_ADDRESS is for a second line.
+# The main line is the address this container or host sends from anyway. ADDITIONAL_ADDRESSES has one address per
+# further line.
 # MOBLINK=on adds the connections of Moblink relays on the LAN to srtla and adapt while they are there.
 set -u
-: "${STREAM:?}" "${MODE:=}" "${SOURCE_URL:=}" "${SRTLA_URL:=}" "${SRT_URL:=}" "${SECOND_ADDRESS:=}" "${MOBLINK:=off}"
+: "${STREAM:?}" "${MODE:=}" "${SOURCE_URL:=}" "${SRTLA_URL:=}" "${SRT_URL:=}" "${MOBLINK:=off}"
+: "${ADDITIONAL_ADDRESSES:=}" "${SECOND_ADDRESS:=}"
 : "${LATENCY_MS:=2000}" "${LOCAL_PORT:=6000}" "${METRICS_PORT:=9099}"
 export LOCAL_PORT METRICS_PORT
 # Only the metrics process needs the optional read token.
 export -n STREAM_STATUS_TOKEN
 [ "$MODE" = adapt ] && LATENCY_MS=${ADAPT_LATENCY_MS:-$LATENCY_MS}
 trap 'trap - TERM INT; kill 0; exit 0' TERM INT
+# The files in /run/forwarder can hold the source URL. Only this user reads them.
+umask 077
 say() { echo "$(date -u +%FT%TZ) $*"; }
 
 if [ "$MODE" = srt ]; then
@@ -22,11 +26,23 @@ else
   url=$SRTLA_URL url_field=${STREAM}_srtla_url
 fi
 
-second=$SECOND_ADDRESS
-[ "${second,,}" = none ] && second=
-
 number='(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])'
 ipv4="^$number(\\.$number){3}$"
+
+# Separated by commas or spaces. SECOND_ADDRESS is the old name and still counts while ADDITIONAL_ADDRESSES is empty.
+addresses_field=${STREAM}_additional_addresses
+list=$ADDITIONAL_ADDRESSES
+if [ -z "$list" ] && [ -n "$SECOND_ADDRESS" ]; then
+  list=$SECOND_ADDRESS addresses_field=${STREAM}_second_address
+fi
+[ "${list,,}" = none ] && list=
+read -ra additional <<< "${list//,/ }"
+bad_address=
+# read takes only the first line, so a value over several lines could hide a wrong entry.
+[[ $list == *$'\n'* ]] && bad_address=1
+for a in "${additional[@]}"; do
+  [[ $a =~ $ipv4 ]] || bad_address=1
+done
 
 # wrong_host FIELD URL: says what can't be a host or a port in there, fails if both can
 wrong_host() {
@@ -99,8 +115,8 @@ wrong_setting() {
     echo "${STREAM}_source_url has to look like rtmp://host:port/path, without spaces"
   elif wrong_host "${STREAM}_source_url" "$SOURCE_URL"; then
     return
-  elif [ "$MODE" != srt ] && [ -n "$second" ] && ! [[ $second =~ $ipv4 ]]; then
-    echo "${STREAM}_second_address has to be an IPv4 address or none"
+  elif [ "$MODE" != srt ] && [ -n "$bad_address" ]; then
+    echo "$addresses_field has to be IPv4 addresses, separated by commas, or none"
   fi
 }
 
@@ -146,7 +162,9 @@ address=${rest%%\?*}
 address=${address%/}
 host=${address%:*} port=${address##*:}
 options=
+passphrase=
 streamid=
+streamid_raw=
 ffmpeg_streamid=()
 belacoder_streamid=()
 progress=()
@@ -154,17 +172,30 @@ progress=()
 # A mode like listener in the URL would make ffmpeg wait for a call, but here the stream always calls the receiver.
 # Decode streamid once here and pass it explicitly to ffmpeg (-srt_streamid) and belacoder (-s) so every mode sends the
 # same bytes on the wire.
+# The passphrase, the stream ID and the source URL stay out of the process list. ffmpeg and belacoder get placeholders
+# like @@SECRET_PASSPHRASE@@, and secret-args.so puts the values from their environment in before they start.
 if [[ $rest == *\?* ]]; then
   query=${rest#*\?}
   if [[ $query =~ (^|\&)(srt_)?streamid=([^\&]*) ]]; then
-    printf -v streamid '%b' "$(sed 's/\\/\\\\/g; s/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' <<< "${BASH_REMATCH[3]}")"
+    streamid_raw=${BASH_REMATCH[3]}
+    printf -v streamid '%b' "$(sed 's/\\/\\\\/g; s/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' <<< "$streamid_raw")"
   fi
   if [ -n "$streamid" ]; then
-    ffmpeg_streamid=(-srt_streamid "$streamid")
-    belacoder_streamid=(-s "$streamid")
+    ffmpeg_streamid=(-srt_streamid @@SECRET_STREAMID@@)
+    belacoder_streamid=(-s @@SECRET_STREAMID@@)
   fi
-  options=$(sed -E 's/(^|&)(mode|(rcv|peer)?latency|tsbpddelay|(srt_)?streamid)=[^&]*//g; s/^&//' <<< "$query")
-  [ -n "$options" ] && options="?$options"
+  query=$(sed -E 's/(^|&)(mode|(rcv|peer)?latency|tsbpddelay|(srt_)?streamid)=[^&]*//g; s/^&//' <<< "$query")
+  if [ -n "$query" ]; then
+    IFS='&' read -ra _opts <<< "$query"
+    for opt in "${_opts[@]}"; do
+      if [[ $opt == passphrase=* ]]; then
+        passphrase=${opt#passphrase=}
+        opt=passphrase=@@SECRET_PASSPHRASE@@
+      fi
+      options+="&$opt"
+    done
+    options="?${options#&}"
+  fi
 fi
 
 case $MODE in
@@ -189,25 +220,36 @@ srtla | adapt)
     last=1
     sleep 2
   done
-  if [ -n "$second" ] && [ "$second" = "$main" ]; then
-    say "the address in ${STREAM}_second_address is the same as the main line, going on without the second line"
-    second=
-  fi
-  if [ "$MOBLINK" = on ] && [ -n "$second" ]; then
-    # Docker doesn't know about this address. If someone answers there, taking it would cut them off.
-    for _ in 1 2 3; do
-      echo > "/dev/udp/$second/9" || true
-      sleep 1
-    done 2> /dev/null
-    if [[ $(ip neigh show "$second" dev eth0) == *lladdr* ]]; then
-      say "the address in ${STREAM}_second_address is already in use on the LAN, going on without the second line"
-      second=
-    else
-      ip addr add "$second/32" dev eth0
+  # Each address once, written the way ip writes it (192.0.2.07 is 192.0.2.7), and not the main line again.
+  lines=()
+  for a in "${additional[@]}"; do
+    IFS=. read -r b1 b2 b3 b4 <<< "$a"
+    a=$((10#$b1)).$((10#$b2)).$((10#$b3)).$((10#$b4))
+    if [ "$a" = "$main" ]; then
+      say "$addresses_field has the address of the main line, going on without it there"
+    elif [[ " ${lines[*]} " != *" $a "* ]]; then
+      lines+=("$a")
     fi
+  done
+  if [ "$MOBLINK" = on ]; then
+    # Docker doesn't know about these addresses. If someone answers there, taking it would cut them off.
+    free=()
+    for a in "${lines[@]}"; do
+      for _ in 1 2 3; do
+        echo > "/dev/udp/$a/9" || true
+        sleep 1
+      done 2> /dev/null
+      if [[ $(ip neigh show "$a" dev eth0) == *lladdr* ]]; then
+        say "$a in $addresses_field is already in use on the LAN, going on without that line"
+      else
+        ip addr add "$a/32" dev eth0
+        free+=("$a")
+      fi
+    done
+    lines=("${free[@]}")
   fi
-  # One line per uplink: address and weight. The second line hardly carries anything until the main line has trouble.
-  printf '%s\n' "$main 10" ${second:+"$second 1"} > /run/forwarder/uplinks.new
+  # One line per uplink: address and weight. The further lines hardly carry anything until the main line has trouble.
+  printf '%s\n' "$main 10" "${lines[@]/%/ 1}" > /run/forwarder/uplinks.new
   cp /run/forwarder/uplinks.new /run/forwarder/fixed.new
   mv /run/forwarder/fixed.new /run/forwarder/fixed
   mv /run/forwarder/uplinks.new /run/forwarder/uplinks
@@ -235,9 +277,6 @@ srtla | adapt)
 esac
 
 if [ "$MODE" = adapt ]; then
-  # belacoder gets the passphrase as an environment variable, so that it stays out of the process list.
-  passphrase=
-  [[ $options =~ [?\&]passphrase=([^\&]*) ]] && passphrase=${BASH_REMATCH[1]}
   printf '%s\n%s\n' "$((${MIN_KBPS:=1500} * 1000))" "$((${MAX_KBPS:=6000} * 1000))" > /run/forwarder/bitrate
   # GStreamer wants app/stream. A path of one part needs a slash at the very end, also behind ?user=…&pass=…
   source=$SOURCE_URL
@@ -267,17 +306,26 @@ route_to_source() {
   [[ $route != *" dev eth0 "* || $route == *" via "* ]] || ip route replace "$ip" via "$bridge" dev eth1
 }
 
+# Output can repeat what the placeholders stand for. hide replaces it with *** before it is written anywhere.
+# shellcheck source=hide.sh
+. /usr/local/lib/hide.sh
+
 run() {
   [ "$MOBLINK" = on ] && route_to_source
   if [ "$MODE" = adapt ]; then
-    [ -n "$passphrase" ] && export SRT_PASSPHRASE=$passphrase
     # The encoder starts here. belacoder writes every change to the same file, for metrics.py.
     echo "$((MAX_KBPS * 1000))" > /run/forwarder/encoder.new &&
       mv /run/forwarder/encoder.new /run/forwarder/encoder
-    belacoder /run/forwarder/pipeline 127.0.0.1 "$LOCAL_PORT" -l "$LATENCY_MS" -b /run/forwarder/bitrate "${belacoder_streamid[@]}"
+    # belacoder reads the passphrase from SRT_PASSPHRASE itself. run is a subshell, the export ends with it.
+    [ -n "$passphrase" ] && export SRT_PASSPHRASE=$passphrase
+    SECRET_STREAMID=$streamid LD_PRELOAD=/usr/local/lib/secret-args.so \
+      belacoder /run/forwarder/pipeline 127.0.0.1 "$LOCAL_PORT" -l "$LATENCY_MS" -b /run/forwarder/bitrate \
+      "${belacoder_streamid[@]}"
   else
-    ffmpeg -nostdin -hide_banner -loglevel error -rw_timeout 5000000 -analyzeduration 5000000 -i "$SOURCE_URL" \
-      -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 -flush_packets 1 \
+    SECRET_PASSPHRASE=$passphrase SECRET_STREAMID=$streamid SECRET_SOURCE_URL=$SOURCE_URL \
+      LD_PRELOAD=/usr/local/lib/secret-args.so \
+      ffmpeg -nostdin -hide_banner -loglevel error -rw_timeout 5000000 -analyzeduration 5000000 \
+      -i @@SECRET_SOURCE_URL@@ -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 -flush_packets 1 \
       -latency "$((LATENCY_MS * 1000))" -pkt_size 1316 "${ffmpeg_streamid[@]}" "${progress[@]}" -f mpegts "$target" |
       while IFS='=' read -r key value; do
         # How much went out, for metrics.py. Read while it is empty, it would look like a new start.
@@ -291,7 +339,9 @@ say "forwarding with $MODE, ${LATENCY_MS} ms SRT latency"
 last=
 while :; do
   start=$SECONDS
-  run 2> /run/forwarder/run.log &
+  # Errors go to run.log, the rest to docker logs, both through hide.
+  { { run 2>&1 >&3 3>&- | hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw" > /run/forwarder/run.log; } 3>&1 |
+    hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw"; } &
   wait $!
   ran=$((SECONDS - start))
   # One line per change. Lines with a URL are left out because a URL can hold a password.

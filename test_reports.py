@@ -210,11 +210,11 @@ class IntegrationTest(unittest.TestCase):
         reports, token = metrics.report_settings()
         self.assertFalse(token)
         stream = metrics.Stream()
-        (self.run_dir / "fixed").write_text("192.0.2.1 10\n")
+        (self.run_dir / "fixed").write_text("192.0.2.1 10\n192.0.2.4 1\n192.0.2.5 1\n")
         relays = self.run_dir / "relays"
         relays.write_text("192.0.2.2 mob1-Phone\n192.0.2.3 mob2-Phone\n")
         link = {"up": 1, "stall_gated": 0, "bitrate_bytes_per_second": 256, "srtla_ack_entries_total": 9}
-        answer = {"192.0.2.1": link, "192.0.2.2": link, "192.0.2.3": link}
+        answer = {f"192.0.2.{n}": link for n in range(1, 6)}
         with patch.object(metrics, "links", return_value=answer) as scrape:
             text = stream.page()
             metrics.publish(reports, stream)
@@ -225,7 +225,8 @@ class IntegrationTest(unittest.TestCase):
             link["srtla_ack_entries_total"] += 1
             text = stream.page()
             self.assertIn('stream_forwarder_line_up{line="Phone 2"} 1', text)
-            self.assertEqual(set(stream.observed), {"main", "relay-2"})
+            self.assertIn('stream_forwarder_line_up{line="line 3"} 1', text)
+            self.assertEqual(set(stream.observed), {"main", "second", "line-3", "relay-2"})
             metrics.publish(reports, stream)
             self.assertEqual(scrape.call_count, 2)
         folder = self.run_dir / "status"
@@ -233,6 +234,7 @@ class IntegrationTest(unittest.TestCase):
         pages = {file.name: json.loads(file.read_text()) for file in folder.iterdir()}
         self.assertEqual(pages["status.json"], pages["state.json"]["status"])
         self.assertNotIn("endpoints", pages["descriptor.json"])
+        self.assertEqual(checked(pages["status.json"], "line-3"), "fine")
         self.assertEqual(checked(pages["status.json"], "relay-2"), "fine")
         self.assertEqual(pages["status.json"]["live"]["state"], "live")
         for private in ["192.0.2.", "private", "Phone", "mob2", "secret", "://", "media.example"]:

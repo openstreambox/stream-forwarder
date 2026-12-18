@@ -2,7 +2,7 @@
 
 Reads one RTMP stream, for example from OBS over a media server like MediaMTX, and sends it on to an SRT or SRTLA
 receiver over all lines at once. A stream keeps running when one line stalls, as long as the others have room for it. A
-line is the usual internet connection, a second one if there is one, and the modem of every
+line is the usual internet connection, any further connection of the host, and the modem of every
 [Moblink](https://github.com/datagutt/moblink-rust) relay on the LAN.
 
 The forwarder reads the media server like any other viewer. If it stops, the connection from OBS carries on. One
@@ -20,9 +20,6 @@ container sends one stream.
 The image is published as `ghcr.io/openstreambox/stream-forwarder`, for amd64 only. Every version has a dated tag,
 and the release of the same name in this repository has its source. `docker-compose.yml` builds the image here instead,
 from the same files.
-
-**For now the stream passphrases and stream IDs are visible in the process list of the host**, see
-[Who can read the addresses](#who-can-read-the-addresses). Moving them out of it is the next change.
 
 ```bash
 cp example.env .env && chmod 600 .env    # then enter the addresses
@@ -51,7 +48,7 @@ All settings are environment variables.
 | `SOURCE_URL` | required | `rtmp://host:port/path`, with `?user=…&pass=…` if the media server asks for a login |
 | `SRT_URL` | | `srt://host:port?streamid=…&passphrase=…`, for `srt` |
 | `SRTLA_URL` | | `srtla://host:port?streamid=…&passphrase=…`, for `srtla` and `adapt` |
-| `SECOND_ADDRESS` | `none` | Another address of this host or container, which the network sends out over a second line |
+| `ADDITIONAL_ADDRESSES` | `none` | More addresses of this host or container, separated by commas, one for each further line |
 | `LATENCY_MS` | `2000` | SRT latency. Longer outages are covered, with more delay |
 | `ADAPT_LATENCY_MS` | `LATENCY_MS` | The same, only for `adapt` |
 | `MAX_KBPS`, `MIN_KBPS` | `6000`, `1500` | Only for `adapt`: highest and lowest video bitrate |
@@ -63,7 +60,7 @@ All settings are environment variables.
 | `STREAM_STATUS_TOKEN` | | Optional read token for the JSON endpoints, 64 lowercase hex digits |
 | `MOBLINK` | `off` | `on` takes in Moblink relays, see below |
 | `MOBLINK_PASSWORD`, `LAN_GATEWAY` | | Only with `MOBLINK=on` |
-| `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. The main line has the weight 10, the second line 1 |
+| `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. The main line has the weight 10, every further line 1 |
 
 If a forwarding setting is invalid, the forwarder sends nothing. The log prefixes the setting with the stream name.
 For example, `main_srtla_url` is the `SRTLA_URL` of the stream `main`. The value itself is never printed.
@@ -117,8 +114,8 @@ camera picture or the platform. Missing measurements stay `unknown`.
 
 Each snapshot replaces the previous one. Within a `source.boot`, accept only increasing `source.seq` values.
 A repeat read of the same sample does not refresh it. Treat it as unknown after `valid_for_ms` (10 seconds)
-without a new sample. Cleared findings normally stay for five minutes. JSON uses `main`, `second` and numbered
-relay IDs. URLs, relay names and addresses stay out of the reports.
+without a new sample. Cleared findings normally stay for five minutes. JSON identifies fixed lines as `main`, `second`,
+`line-3`, `line-4` and so on. Relays get numbered IDs. URLs, relay names and addresses stay out of the reports.
 
 **HTTP is optional.** With only `STREAM_STATUS_ID` set, the reports stay in the container. To enable the three GETs
 on `METRICS_PORT`, set `STREAM_STATUS_TOKEN` in `.env` to the output of `openssl rand -hex 32` and recreate the
@@ -132,11 +129,16 @@ printf 'Authorization: Bearer %s\n' "$STREAM_STATUS_TOKEN" | curl -fsS -H @- htt
 Invalid report settings fail `forwarder check`. At runtime they disable reports and leave forwarding and
 Prometheus running. The JSON endpoints return 404 when disabled, 401 without a valid token and 503 on stale data.
 
-## Second line
+## Further lines
 
-The network has to send traffic from `SECOND_ADDRESS` out over the second line. That line carries about 1 % of the
-stream until the main line has trouble, then up to all of it, and parts of it more than once. In `srtla` it therefore
-needs more upload than the bitrate of the stream: about twice as much with a latency of 2000, about 1.25 times with 3000.
+The network has to send traffic from each address in `ADDITIONAL_ADDRESSES` out over its own line. These lines carry
+about 1 % of the stream until the main line has trouble, then up to all of it, and parts of it more than once. In
+`srtla` a line that has to stand in alone therefore needs more upload than the bitrate of the stream: about twice as
+much with a latency of 2000, about 1.25 times with 3000.
+
+An address that is listed twice or is the one of the main line is used once. If one entry isn't an IPv4 address, nothing
+is sent and the log says so. `SECOND_ADDRESS`, the old name for a single further line, still works while
+`ADDITIONAL_ADDRESSES` is empty.
 
 ## When the lines are weaker than the stream
 
@@ -163,12 +165,18 @@ container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to th
 
 ## Who can read the addresses
 
-Whoever can list the processes on the host can read the stream URLs there, with their passphrases and stream IDs, and
-the Moblink password. Whoever can use Docker can also read the settings of the container. Only `adapt` keeps the
-passphrase out of the process list. This is known and gets fixed next.
+ffmpeg and belacoder get the passphrase, the stream ID and the source URL in their environment, which only processes of
+the same user and root can read. The process list shows placeholders like `@@SECRET_PASSPHRASE@@` instead, and
+`secret-args.so` puts the values in before the programs start (`secret-args.c`). All their output goes through a
+filter (`hide.sh`) that replaces these values and the password parts of the source URL with `***`. The test picture
+gets its publish URL the same way. Inside the container, `/run/forwarder/pipeline` holds the source URL and
+`/run/forwarder/run.log` the last error output. Only the user of the container can read them, and both are only kept in
+memory.
 
-With a passphrase `adapt` encrypts with AES-128 and ignores `pbkeylen`. Inside the container, `/run/forwarder/pipeline` holds the source URL and
-`/run/forwarder/run.log` the last error output, URLs included. Both are only kept in memory.
+The Moblink password is still visible in the process list, because the Moblink streamer only takes it as an argument.
+Whoever can use Docker can read all settings of the container.
+
+With a passphrase `adapt` encrypts with AES-128 and ignores `pbkeylen`.
 
 ## Building
 
@@ -178,8 +186,8 @@ image, like dpkg and perl, only change with its digest. With `--build-arg SNAPSH
 are the ones of that moment, which makes a build repeatable but slower. Only the certificates for the snapshot server are
 fetched from the current package lists first, in a stage of their own that the image does not keep.
 
-`--target base` ends before the programs of other projects and has only the Ubuntu packages. It is published too, with
-`-base` after the tag.
+`--target base` ends before the programs of other projects and has only the Ubuntu packages, `secret-args.so` and
+`hide.sh`. It is published too, with `-base` after the tag.
 
 ## Checks and releases
 

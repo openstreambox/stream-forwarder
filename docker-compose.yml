@@ -22,6 +22,8 @@ services:
       SOURCE_URL: &source ${SOURCE_URL:-}
       SRTLA_URL: ${SRTLA_URL:-}
       SRT_URL: ${SRT_URL:-}
+      ADDITIONAL_ADDRESSES: ${ADDITIONAL_ADDRESSES:-}
+      # The old name of a single further line, read while ADDITIONAL_ADDRESSES is empty
       SECOND_ADDRESS: ${SECOND_ADDRESS:-}
       STREAM_STATUS_ID: ${STREAM_STATUS_ID:-}
       STREAM_SESSION_ID: ${STREAM_SESSION_ID:-}

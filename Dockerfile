@@ -9,6 +9,14 @@ FROM ubuntu AS certificates
 RUN touch /ca.crt; [ -z "$SNAPSHOT" ] || { apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     cp /etc/ssl/certs/ca-certificates.crt /ca.crt; }
 
+# Keeps the passphrase, the stream ID and the source URL out of the process list, see secret-args.c.
+FROM ubuntu AS secret-args
+RUN --mount=type=bind,from=certificates,source=/ca.crt,target=/run/ca.crt set -eu; \
+    apt-get update ${SNAPSHOT:+-S "$SNAPSHOT" -o Acquire::https::CaInfo=/run/ca.crt}; \
+    apt-get install -y --no-install-recommends ${SNAPSHOT:+-S "$SNAPSHOT" -o Acquire::https::CaInfo=/run/ca.crt} gcc libc6-dev
+COPY secret-args.c /src/
+RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o /secret-args.so /src/secret-args.c
+
 # Ubuntu 24.04 with ffmpeg, GStreamer, x264 and SRT from its own packages.
 FROM ubuntu AS base
 LABEL org.opencontainers.image.source=https://github.com/openstreambox/stream-forwarder
@@ -25,6 +33,8 @@ RUN --mount=type=bind,from=certificates,source=/ca.crt,target=/run/ca.crt set -e
       ca-certificates iproute2 procps python3; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/debconf/*-old /var/log/apt /var/log/dpkg.log \
       /var/log/alternatives.log
+COPY --from=secret-args /secret-args.so /usr/local/lib/
+COPY --chmod=644 hide.sh /usr/local/lib/
 
 FROM base AS belacoder
 RUN apt-get update ${SNAPSHOT:+-S "$SNAPSHOT"} && \
