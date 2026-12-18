@@ -124,6 +124,22 @@ fetched from the current package lists first, in a stage of their own that the i
 `--target base` ends before the programs of other projects and has only the Ubuntu packages. It is published too, with
 `-base` after the tag.
 
+## Checks and releases
+
+Every change goes through `.github/workflows/ci.yml`: ruff and mypy for `metrics.py`, ShellCheck and shfmt for the
+scripts, hadolint for the Dockerfile, actionlint and zizmor for the workflows, and `tests/smoke.sh` on a new build. The
+smoke test streams a test picture through MediaMTX and the image, in `srt` and through the pipeline of `adapt`. The
+Python-based checks are pinned with their hashes in `uv.lock`:
+
+```bash
+uv run --only-group check ruff check      # likewise ruff format --check, mypy, shellcheck, actionlint, zizmor .
+tests/smoke.sh stream-forwarder:local
+```
+
+A tag like `2026.12.18` publishes a version. `.github/workflows/release.yml` runs `release.sh`, which pushes both images
+by digest, runs the smoke test on them, collects the source files, then tags the images and makes the release.
+`./release.sh 2026.12.18` does all of that locally without pushing.
+
 ## Licence
 
 The scripts and patches in this repository are GPL-3.0-or-later, see [LICENSE](LICENSE). The image has programs of other

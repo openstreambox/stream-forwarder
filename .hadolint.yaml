@@ -1,0 +1,7 @@
+ignored:
+  # The Ubuntu packages are the current ones on purpose, for their security updates. SNAPSHOT pins them, see README.
+  - DL3008
+  # One cd in a RUN that works in one directory
+  - DL3003
+  # nobody is in every Ubuntu image
+  - DL3066

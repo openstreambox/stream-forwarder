@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Install the checks
+        run: |
+          uv sync --locked --only-group check
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          curl -fsSL -o "$RUNNER_TEMP/bin/shfmt" \
+            https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64
+          curl -fsSL -o "$RUNNER_TEMP/bin/hadolint" \
+            https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64
+          sha256sum -c << SUMS
+          f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  $RUNNER_TEMP/bin/shfmt
+          a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244  $RUNNER_TEMP/bin/hadolint
+          SUMS
+          chmod +x "$RUNNER_TEMP/bin/shfmt" "$RUNNER_TEMP/bin/hadolint"
+      - name: Python
+        if: ${{ !cancelled() }}
+        run: |
+          ruff check --output-format=github
+          ruff format --check
+          mypy
+      - name: Shell
+        if: ${{ !cancelled() }}
+        run: |
+          git ls-files -z '*.sh' | xargs -0 shellcheck
+          shfmt --diff .
+      - name: Dockerfile
+        if: ${{ !cancelled() }}
+        run: hadolint --format tty Dockerfile
+      - name: Workflows
+        if: ${{ !cancelled() }}
+        run: |
+          actionlint
+          zizmor --format=github .
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  image:
+    name: Image
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compose files
+        run: |
+          cp example.env .env
+          docker compose config --quiet
+          MOBLINK_PASSWORD=x docker compose -f docker-compose.yml -f moblink.yml config --quiet
+      - name: Build
+        run: |
+          docker build --target base --tag stream-forwarder:base .
+          docker build --tag stream-forwarder:ci .
+      - name: Smoke test
+        run: tests/smoke.sh stream-forwarder:ci
