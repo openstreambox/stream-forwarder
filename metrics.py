@@ -53,7 +53,7 @@ def read_number(name):
 
 def links():
     """What srtla_send reports, as {address: {metric: value}}."""
-    found = defaultdict(dict)
+    found: defaultdict[str, dict[str, float]] = defaultdict(dict)
     connection = http.client.HTTPConnection("127.0.0.1", SRTLA_PORT, timeout=1)
     try:
         connection.request("GET", "/metrics")
@@ -92,7 +92,7 @@ class Stream:
         # What the receiver confirmed or ffmpeg sent, and when that last grew
         self.counter, self.grew = 0, float("-inf")
         self.totals = Totals()
-        self.history = deque()
+        self.history: deque[tuple[float, int]] = deque()
         # Keep each Moblink tunnel's label stable while that tunnel exists so removing an earlier duplicate
         # doesn't move another tunnel's traffic onto the departed relay's label in Grafana.
         self.relay_names = {}
@@ -100,7 +100,9 @@ class Stream:
     def lines(self):
         """(address, name) of every line: first the fixed ones, then the Moblink relays, which bring their own names."""
         names = itertools.chain(["main", "second"], (f"line {n}" for n in itertools.count(3)))
-        fixed = [(line.split()[0], name) for line, name in zip(read("fixed").splitlines(), names) if line.split()]
+        # names never ends
+        pairs = zip(read("fixed").splitlines(), names, strict=False)
+        fixed = [(line.split()[0], name) for line, name in pairs if line.split()]
         used = {name for _, name in fixed}
 
         relays = re.findall(r"^(\S+) (mob\d+-(.*))", read("relays"), re.M)
@@ -199,10 +201,9 @@ class Stream:
     def page(self):
         metrics = defaultdict(list, mode=[f'{{mode="{MODE}"}} 1'])
         for metric, value, line in self.samples():
-            if metric.endswith("bits_per_second"):
-                value = int(value)
+            shown = int(value) if metric.endswith("bits_per_second") else value
             label = f'{{line="{line}"}}' if line is not None else ""
-            metrics[metric].append(f"{label} {value:.15g}")
+            metrics[metric].append(f"{label} {shown:.15g}")
         text = ""
         for metric, values in sorted(metrics.items()):
             name = f"stream_forwarder_{metric}"

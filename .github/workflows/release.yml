@@ -1,0 +1,61 @@
+name: Release
+
+# A tag like 2026.12.18 publishes both images and a release of the same name with their source.
+# Pull requests that change how that happens run everything up to the push.
+on:
+  push:
+    tags: ["[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - release.sh
+      - sources.sh
+      - Dockerfile
+      - dpkg-excludes
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Release dry run
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./release.sh 0000.00.00
+
+  release:
+    name: Release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write # the release
+      packages: write # the images
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Images and source
+        run: ./release.sh "$GITHUB_REF_NAME" push
+      - name: Release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release/NOTES.md \
+            release/ubuntu-sources.tar release/belacoder-source.tar.xz release/notices.tar.xz release/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

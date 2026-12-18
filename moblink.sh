@@ -29,7 +29,10 @@ while sleep 0.5; do
   [ "$relays" = "$last" ] && continue
   echo "$relays" > $run/relays.new
   mv $run/relays.new $run/relays
-  { cat $run/fixed; while read -r a _; do [ -n "$a" ] && echo "$a $MOBLINK_WEIGHT"; done <<< "$relays"; } > $run/uplinks.new
+  {
+    cat $run/fixed
+    while read -r a _; do [ -n "$a" ] && echo "$a $MOBLINK_WEIGHT"; done <<< "$relays"
+  } > $run/uplinks.new
   mv $run/uplinks.new $run/uplinks
   pkill -HUP -x srtla_send
   say "relays in use: $(tr '\n' ',' <<< "${relays:-none}")"
