@@ -58,12 +58,16 @@ All settings are environment variables.
 | `FPS`, `PRESET` | `60`, `superfast` | Only for `adapt`: frame rate and x264 preset |
 | `LOCAL_PORT` | `6000` | Port inside the host, different for every stream in the same network |
 | `METRICS_PORT` | `9099` | Port of the metrics, different for every stream in the same network |
+| `STREAM_STATUS_ID` | | Random, persistent ID for this forwarder. Enables [IRL Commons reports](#irl-commons-reports) |
+| `STREAM_SESSION_ID` | | Optional show ID from stream-session, 32 lowercase hex digits |
+| `STREAM_STATUS_TOKEN` | | Optional read token for the JSON endpoints, 64 lowercase hex digits |
 | `MOBLINK` | `off` | `on` takes in Moblink relays, see below |
 | `MOBLINK_PASSWORD`, `LAN_GATEWAY` | | Only with `MOBLINK=on` |
 | `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. The main line has the weight 10, the second line 1 |
 
-If a setting can't work, nothing is sent and the log names it with the name of the stream in front: `main_srtla_url` is
-the `SRTLA_URL` of the stream `main`. The value itself is never printed. This checks the settings without starting:
+If a forwarding setting is invalid, the forwarder sends nothing. The log prefixes the setting with the stream name.
+For example, `main_srtla_url` is the `SRTLA_URL` of the stream `main`. The value itself is never printed.
+Check the settings without starting the stream with this command.
 
 ```bash
 docker compose run --rm forwarder check
@@ -74,6 +78,59 @@ passphrase has 10 to 79 characters and can't contain `+`, `%` or `&`. If `pbkeyl
 `16`, `24` or `32`).
 
 If the receiver stops answering and its name leads to a new address, the stream starts again there by itself.
+
+## IRL Commons reports
+
+Set `STREAM_STATUS_ID` in `.env` to the output of `openssl rand -hex 16` once per forwarder. Keep it across restarts.
+It can contain 4 to 64 ASCII letters, digits, underscores or hyphens. Keep stream keys, names and device IDs out of it.
+If several devices report on the same show, they can share a [stream-session](https://github.com/irl-commons/stream-session)
+ID in `STREAM_SESSION_ID`. Leave it blank between shows.
+
+```bash
+docker compose up -d --build
+docker compose exec -T forwarder cat /run/forwarder/status/status.json
+```
+
+The same sample that feeds Prometheus updates three files in `/run/forwarder/status/` about every two seconds.
+
+| File | Optional GET | Contents |
+|---|---|---|
+| `status.json` | `/status.json` | [stream-status v0](https://github.com/irl-commons/stream-status) snapshot with findings and checks |
+| `descriptor.json` | `/sc` | Jobs, input and output protocols, and available report endpoints |
+| `state.json` | `/sc/state` | Port states, active routes and the complete status snapshot from that sample |
+
+The last two files are an **experimental stream-components** interface. A route describes activity observed here.
+The source and receiver have anonymous placeholders. There is no LAN announcement, pairing or remote control.
+
+**Reading the result.** In `srtla` and `adapt`, `live` means SRTLA data acknowledgements advanced in the last
+five seconds. In `srt`, ffmpeg can show local progress only. The output port can be up while delivery stays
+`unknown`. Turning the forwarder off or rejecting its settings gives `not_live`. The forwarder cannot verify the
+camera picture or the platform. Missing measurements stay `unknown`.
+
+- `link.idle_connected` is informational. A connected line has carried at most 1024 bit/s for 20 seconds while
+  another carries more. A backup can do that by design. The finding clears when the line reaches 2048 bit/s,
+  when it leaves the bond or when the stream stops.
+- `x_openstreambox.link.unavailable` means the line is down or temporarily excluded from sending.
+- `x_openstreambox.transport.no_progress` means a measured pause of over five seconds. The finding is informational
+  while the forwarder waits for the first stream. After forwarding begins, it's a warning.
+- `x_openstreambox.transport.invalid_settings` means a forwarding setting prevents startup.
+
+Each snapshot replaces the previous one. Within a `source.boot`, accept only increasing `source.seq` values.
+A repeat read of the same sample does not refresh it. Treat it as unknown after `valid_for_ms` (10 seconds)
+without a new sample. Cleared findings normally stay for five minutes. JSON uses `main`, `second` and numbered
+relay IDs. URLs, relay names and addresses stay out of the reports.
+
+**HTTP is optional.** With only `STREAM_STATUS_ID` set, the reports stay in the container. To enable the three GETs
+on `METRICS_PORT`, set `STREAM_STATUS_TOKEN` in `.env` to the output of `openssl rand -hex 32` and recreate the
+container. The port serves plain HTTP on all interfaces. Keep it private and use a TLS proxy for remote access.
+`/metrics` remains unauthenticated. With the token in the reader's environment, send it in a header.
+
+```bash
+printf 'Authorization: Bearer %s\n' "$STREAM_STATUS_TOKEN" | curl -fsS -H @- http://127.0.0.1:9099/sc/state
+```
+
+Invalid report settings fail `forwarder check`. At runtime they disable reports and leave forwarding and
+Prometheus running. The JSON endpoints return 404 when disabled, 401 without a valid token and 503 on stale data.
 
 ## Second line
 
@@ -123,6 +180,10 @@ fetched from the current package lists first, in a stage of their own that the i
 
 `--target base` ends before the programs of other projects and has only the Ubuntu packages. It is published too, with
 `-base` after the tag.
+
+Run `python3 -m unittest` for the report tests. To check the generated snapshots against the reference validator
+as well, install `jsonschema`, clone [stream-status](https://github.com/irl-commons/stream-status) alongside this
+repository and run `STREAM_STATUS_TOOLS=../stream-status/tools python3 -m unittest`.
 
 ## Licence
 

@@ -1,6 +1,7 @@
 *
 !*.sh
 !metrics.py
+!reports.py
 !*.patch
 !dpkg-excludes
 !LICENSE

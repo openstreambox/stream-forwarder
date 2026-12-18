@@ -2,26 +2,32 @@
 """Tells Prometheus on METRICS_PORT what this stream is doing, in every mode.
 
 Lines get a name here. Addresses, stream IDs and passphrases are never passed on.
-The same text is in /run/forwarder/metrics.
+The same text is in /run/forwarder/metrics. Optional JSON reports share this sample.
 """
 
+import hmac
 import http.client
 import http.server
 import itertools
+import json
+import math
 import os
 import re
 import socketserver
+import sys
 import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
 
+from reports import VALID_FOR_MS, Line, Reports
+
 RUN = Path("/run/forwarder")
 MODE = os.environ.get("MODE", "")
 if MODE not in ("off", "srt", "srtla", "adapt"):
     MODE = "invalid"
-METRICS_PORT = int(os.environ["METRICS_PORT"])
-SRTLA_PORT = int(os.environ["LOCAL_PORT"])
+METRICS_PORT = int(os.environ.get("METRICS_PORT", 9099))
+SRTLA_PORT = int(os.environ.get("LOCAL_PORT", 6000))
 OFF, NOT_SENDING, SENDING, WRONG_SETTING = range(4)
 
 HELP = {
@@ -57,13 +63,21 @@ def links():
     connection = http.client.HTTPConnection("127.0.0.1", SRTLA_PORT, timeout=1)
     try:
         connection.request("GET", "/metrics")
-        text = connection.getresponse().read().decode(errors="replace")
+        response = connection.getresponse()
+        if response.status != 200:
+            return found
+        text = response.read().decode(errors="replace")
     except (OSError, http.client.HTTPException):
         return found
     finally:
         connection.close()
     for metric, address, value in re.findall(r'^srtla_send_link_(\w+)\{[^}]*ip="([^"]+)"[^}]*\} (\S+)', text, re.M):
-        found[address][metric] = float(value)
+        try:
+            number = float(value)
+        except ValueError:
+            continue
+        if math.isfinite(number) and number >= 0:
+            found[address][metric] = number
     return found
 
 
@@ -93,35 +107,37 @@ class Stream:
         self.counter, self.grew = 0, float("-inf")
         self.totals = Totals()
         self.history = deque()
+        self.sent = None
+        self.observed = {}
         # Keep each Moblink tunnel's label stable while that tunnel exists so removing an earlier duplicate
         # doesn't move another tunnel's traffic onto the departed relay's label in Grafana.
-        self.relay_names = {}
+        self.relays = {}
+        self.relay_number = itertools.count(1)
 
     def lines(self):
-        """(address, name) of every line: first the fixed ones, then the Moblink relays, which bring their own names."""
+        """Address, Prometheus label and anonymous report ID of each line."""
         names = itertools.chain(["main", "second"], (f"line {n}" for n in itertools.count(3)))
         fixed = [(line.split()[0], name) for line, name in zip(read("fixed").splitlines(), names) if line.split()]
         used = {name for _, name in fixed}
 
         relays = re.findall(r"^(\S+) (mob\d+-(.*))", read("relays"), re.M)
         active = {(address, iface) for address, iface, _ in relays}
-        self.relay_names = {key: label for key, label in self.relay_names.items() if key in active}
-        used.update(self.relay_names.values())
+        self.relays = {key: names for key, names in self.relays.items() if key in active}
+        used.update(label for label, _ in self.relays.values())
 
-        result = list(fixed)
+        result = [(address, name, name.replace(" ", "-")) for address, name in fixed]
         for address, iface, raw_name in relays:
             key = (address, iface)
-            label = self.relay_names.get(key)
-            if label is None:
+            if key not in self.relays:
                 base = re.sub(r"[^\w .-]", "-", raw_name, flags=re.A) or iface
                 label = base
                 for n in itertools.count(2):
                     if label not in used:
                         break
                     label = f"{base} {n}"
-                self.relay_names[key] = label
+                self.relays[key] = label, f"relay-{next(self.relay_number)}"
                 used.add(label)
-            result.append((address, label))
+            result.append((address, *self.relays[key]))
         return result
 
     def count(self, now, counter):
@@ -133,13 +149,21 @@ class Stream:
         """Bitrate and samples of srtla and adapt."""
         bitrate, samples = 0, []
         answer = links()
-        for address, name in self.lines():
+        self.observed = {}
+        for address, name, line_id in self.lines():
             link = answer.get(address, {})
             bits = 8 * link.get("bitrate_bytes_per_second", 0)
             bitrate += bits
             self.totals.add(address, link)
             # A silent line is gated after about a second, but only counts as down after 15.
             up = bool(link.get("up")) and not link.get("stall_gated")
+            # Prometheus historically reports zero for missing series. The JSON reports
+            # distinguish no evidence from a link that actually reported zero.
+            required = ("up", "stall_gated", "bitrate_bytes_per_second", "srtla_ack_entries_total")
+            if all(key in link for key in required):
+                self.observed[line_id] = Line(up, int(bits), int(link["srtla_ack_entries_total"]))
+            else:
+                self.observed[line_id] = None
             samples += [("line_up", int(up), name), ("line_bits_per_second", bits, name)]
             if up:
                 samples.append(("line_rtt_seconds", link.get("rtt_ms", 0) / 1000, name))
@@ -156,7 +180,8 @@ class Stream:
 
     def single(self, now):
         """Bitrate and samples of srt. ffmpeg only knows how much it handed to SRT, and stops without an answer."""
-        sent = read_number("sent") or 0
+        self.sent = read_number("sent")
+        sent = self.sent or 0
         if sent < self.counter:
             self.history.clear()
         self.count(now, sent)
@@ -212,14 +237,71 @@ class Stream:
         return text
 
 
+REPORT_PATHS = {"/status.json": "status.json", "/sc": "descriptor.json", "/sc/state": "state.json"}
+
+
+def report_settings():
+    source = os.environ.get("STREAM_STATUS_ID", "")
+    session = os.environ.get("STREAM_SESSION_ID", "")
+    token = os.environ.get("STREAM_STATUS_TOKEN", "")
+    if not (source or session or token):
+        return None, None
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", source):
+        raise ValueError("STREAM_STATUS_ID needs 4 to 64 letters, digits, underscores or hyphens")
+    if session and not re.fullmatch(r"[a-f0-9]{32}", session):
+        raise ValueError("STREAM_SESSION_ID needs 32 lowercase hex digits")
+    if token and not re.fullmatch(r"[a-f0-9]{64}", token):
+        raise ValueError("STREAM_STATUS_TOKEN needs 64 lowercase hex digits")
+    protocol = "rtmps" if os.environ.get("SOURCE_URL", "").startswith("rtmps://") else "rtmp"
+    reports = Reports(source, MODE, session, os.environ.get("MOBLINK") == "on", protocol)
+    if token:
+        reports.descriptor["endpoints"] = [
+            {"api": "stream-status", "path": "/status.json"},
+            {"api": "stream-components", "path": "/sc"},
+            {"api": "stream-components.state", "path": "/sc/state"},
+        ]
+    return reports, token
+
+
+def publish(reports, stream):
+    now = time.monotonic()
+    documents = reports.documents(now, time.time(), stream.state == WRONG_SETTING, stream.sent, stream.observed)
+    pages = {name: (json.dumps(doc, separators=(",", ":")) + "\n").encode() for name, doc in documents.items()}
+    Handler.reports = now, pages
+    folder = RUN / "status"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    for name, page in pages.items():
+        tmp = folder / (name + ".new")
+        tmp.write_bytes(page)
+        tmp.replace(folder / name)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     timeout = 5
     text = ""
+    token = None
+    reports = None
 
     def do_GET(self):
-        body = Handler.text.encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        path = self.path.partition("?")[0]
+        if path in ("/", "/metrics"):
+            return self.reply(200, "text/plain; version=0.0.4", Handler.text.encode())
+        if path not in REPORT_PATHS or not Handler.token:
+            return self.reply(404)
+        auth = self.headers.get("Authorization", "").encode("latin-1")
+        if not hmac.compare_digest(auth, b"Bearer " + Handler.token.encode()):
+            return self.reply(401)
+        reports = Handler.reports
+        if not reports or time.monotonic() - reports[0] >= VALID_FOR_MS / 1000:
+            return self.reply(503)
+        self.reply(200, "application/json", reports[1][REPORT_PATHS[path]])
+
+    def reply(self, status, content_type="text/plain", body=b""):
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        if status == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -237,11 +319,30 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 def main():
+    check = sys.argv[1:] == ["check"]
+    try:
+        reports, Handler.token = report_settings()
+    except ValueError as error:
+        print(f"JSON reports disabled: {error}", file=sys.stderr)
+        if check:
+            return 1
+        reports = None
+    if check:
+        return 0
     stream, server = Stream(), None
+    write_failed = False
     while True:
         Handler.text = stream.page()
         (RUN / "metrics.new").write_text(Handler.text, encoding="utf-8")
         (RUN / "metrics.new").replace(RUN / "metrics")
+        if reports:
+            try:
+                publish(reports, stream)
+                write_failed = False
+            except OSError:
+                if not write_failed:
+                    print("Could not write JSON reports", file=sys.stderr)
+                write_failed = True
         if not server:
             # The port can be taken for a moment after a restart. The stream itself doesn't need it.
             try:
@@ -252,4 +353,5 @@ def main():
         time.sleep(2)
 
 
-main()
+if __name__ == "__main__":
+    sys.exit(main())

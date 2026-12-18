@@ -16,16 +16,19 @@ services:
       options:
         max-size: 10m
         max-file: "5"
-    environment: &settings
+    environment:
       STREAM: main
       MODE: ${MODE:-}
-      SOURCE_URL: ${SOURCE_URL:-}
+      SOURCE_URL: &source ${SOURCE_URL:-}
       SRTLA_URL: ${SRTLA_URL:-}
       SRT_URL: ${SRT_URL:-}
       SECOND_ADDRESS: ${SECOND_ADDRESS:-}
+      STREAM_STATUS_ID: ${STREAM_STATUS_ID:-}
+      STREAM_SESSION_ID: ${STREAM_SESSION_ID:-}
+      STREAM_STATUS_TOKEN: ${STREAM_STATUS_TOKEN:-}
       LATENCY_MS: 2000
       # Only for adapt
-      MAX_KBPS: 6000
+      MAX_KBPS: &max_kbps 6000
       MIN_KBPS: 1500
       FPS: 60
       PRESET: superfast
@@ -36,7 +39,8 @@ services:
     profiles: [test]
     restart: "no"
     environment:
-      <<: *settings
+      SOURCE_URL: *source
+      MAX_KBPS: *max_kbps
       # If the media server has a login of its own for publishers
       PUBLISH_URL: ${PUBLISH_URL:-}
     entrypoint: ["/bin/bash", "/usr/local/bin/test-picture.sh"]
