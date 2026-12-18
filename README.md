@@ -21,9 +21,6 @@ The image is published as `ghcr.io/openstreambox/stream-forwarder`, for amd64 on
 and the release of the same name in this repository has its source. `docker-compose.yml` builds the image here instead,
 from the same files.
 
-**For now the stream passphrases and stream IDs are visible in the process list of the host**, see
-[Who can read the addresses](#who-can-read-the-addresses). Moving them out of it is the next change.
-
 ```bash
 cp example.env .env && chmod 600 .env    # then enter the addresses
 docker compose up -d --build
@@ -106,12 +103,17 @@ container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to th
 
 ## Who can read the addresses
 
-Whoever can list the processes on the host can read the stream URLs there, with their passphrases and stream IDs, and
-the Moblink password. Whoever can use Docker can also read the settings of the container. Only `adapt` keeps the
-passphrase out of the process list. This is known and gets fixed next.
+ffmpeg and belacoder get the passphrase, the stream ID and the source URL in their environment, which only processes of
+the same user and root can read. The process list shows placeholders like `@@SECRET_PASSPHRASE@@` instead, and
+`secret-args.so` puts the values in before the programs start (`secret-args.c`). Their error output goes through a
+filter that replaces these values with `***`. Inside the container, `/run/forwarder/pipeline` holds the source URL and
+`/run/forwarder/run.log` the last error output. Only the user of the container can read them, and both are only kept in
+memory.
 
-With a passphrase `adapt` encrypts with AES-128 and ignores `pbkeylen`. Inside the container, `/run/forwarder/pipeline` holds the source URL and
-`/run/forwarder/run.log` the last error output, URLs included. Both are only kept in memory.
+The Moblink password is still visible in the process list, because the Moblink streamer only takes it as an argument.
+Whoever can use Docker can read all settings of the container.
+
+With a passphrase `adapt` encrypts with AES-128 and ignores `pbkeylen`.
 
 ## Building
 
@@ -121,8 +123,8 @@ image, like dpkg and perl, only change with its digest. With `--build-arg SNAPSH
 are the ones of that moment, which makes a build repeatable but slower. Only the certificates for the snapshot server are
 fetched from the current package lists first, in a stage of their own that the image does not keep.
 
-`--target base` ends before the programs of other projects and has only the Ubuntu packages. It is published too, with
-`-base` after the tag.
+`--target base` ends before the programs of other projects and has only the Ubuntu packages and `secret-args.so`. It is
+published too, with `-base` after the tag.
 
 ## Checks and releases
 

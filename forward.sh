@@ -12,6 +12,8 @@ set -u
 export LOCAL_PORT METRICS_PORT
 [ "$MODE" = adapt ] && LATENCY_MS=${ADAPT_LATENCY_MS:-$LATENCY_MS}
 trap 'trap - TERM INT; kill 0; exit 0' TERM INT
+# The files in /run/forwarder can hold the source URL. Only this user reads them.
+umask 077
 say() { echo "$(date -u +%FT%TZ) $*"; }
 
 if [ "$MODE" = srt ]; then
@@ -144,7 +146,9 @@ address=${rest%%\?*}
 address=${address%/}
 host=${address%:*} port=${address##*:}
 options=
+passphrase=
 streamid=
+streamid_raw=
 ffmpeg_streamid=()
 belacoder_streamid=()
 progress=()
@@ -152,17 +156,30 @@ progress=()
 # A mode like listener in the URL would make ffmpeg wait for a call, but here the stream always calls the receiver.
 # Decode streamid once here and pass it explicitly to ffmpeg (-srt_streamid) and belacoder (-s) so every mode sends the
 # same bytes on the wire.
+# The passphrase, the stream ID and the source URL stay out of the process list. ffmpeg and belacoder get placeholders
+# like @@SECRET_PASSPHRASE@@, and secret-args.so puts the values from their environment in before they start.
 if [[ $rest == *\?* ]]; then
   query=${rest#*\?}
   if [[ $query =~ (^|\&)(srt_)?streamid=([^\&]*) ]]; then
-    printf -v streamid '%b' "$(sed 's/\\/\\\\/g; s/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' <<< "${BASH_REMATCH[3]}")"
+    streamid_raw=${BASH_REMATCH[3]}
+    printf -v streamid '%b' "$(sed 's/\\/\\\\/g; s/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' <<< "$streamid_raw")"
   fi
   if [ -n "$streamid" ]; then
-    ffmpeg_streamid=(-srt_streamid "$streamid")
-    belacoder_streamid=(-s "$streamid")
+    ffmpeg_streamid=(-srt_streamid @@SECRET_STREAMID@@)
+    belacoder_streamid=(-s @@SECRET_STREAMID@@)
   fi
-  options=$(sed -E 's/(^|&)(mode|(rcv|peer)?latency|tsbpddelay|(srt_)?streamid)=[^&]*//g; s/^&//' <<< "$query")
-  [ -n "$options" ] && options="?$options"
+  query=$(sed -E 's/(^|&)(mode|(rcv|peer)?latency|tsbpddelay|(srt_)?streamid)=[^&]*//g; s/^&//' <<< "$query")
+  if [ -n "$query" ]; then
+    IFS='&' read -ra _opts <<< "$query"
+    for opt in "${_opts[@]}"; do
+      if [[ $opt == passphrase=* ]]; then
+        passphrase=${opt#passphrase=}
+        opt=passphrase=@@SECRET_PASSPHRASE@@
+      fi
+      options+="&$opt"
+    done
+    options="?${options#&}"
+  fi
 fi
 
 case $MODE in
@@ -233,9 +250,6 @@ srtla | adapt)
 esac
 
 if [ "$MODE" = adapt ]; then
-  # belacoder gets the passphrase as an environment variable, so that it stays out of the process list.
-  passphrase=
-  [[ $options =~ [?\&]passphrase=([^\&]*) ]] && passphrase=${BASH_REMATCH[1]}
   printf '%s\n%s\n' "$((${MIN_KBPS:=1500} * 1000))" "$((${MAX_KBPS:=6000} * 1000))" > /run/forwarder/bitrate
   # GStreamer wants app/stream. A path of one part needs a slash at the very end, also behind ?user=…&pass=…
   source=$SOURCE_URL
@@ -265,17 +279,43 @@ route_to_source() {
   [[ $route != *" dev eth0 "* || $route == *" via "* ]] || ip route replace "$ip" via "$bridge" dev eth1
 }
 
+# Error output can repeat what the placeholders stand for. hide replaces it with *** before it is written anywhere.
+hide() {
+  local query=
+  [[ $SOURCE_URL == *\?* ]] && query=${SOURCE_URL#*\?}
+  SECRET_1=$SOURCE_URL SECRET_2=$query SECRET_3=$passphrase SECRET_4=$streamid SECRET_5=$streamid_raw LC_ALL=C awk '
+    BEGIN { for (i = 1; i <= 5; i++) if (ENVIRON["SECRET_" i] != "") secret[++n] = ENVIRON["SECRET_" i] }
+    {
+      line = $0
+      for (i = 1; i <= n; i++) {
+        out = ""
+        while (at = index(line, secret[i])) {
+          out = out substr(line, 1, at - 1) "***"
+          line = substr(line, at + length(secret[i]))
+        }
+        line = out line
+      }
+      print line
+      fflush()
+    }'
+}
+
 run() {
   [ "$MOBLINK" = on ] && route_to_source
   if [ "$MODE" = adapt ]; then
-    [ -n "$passphrase" ] && export SRT_PASSPHRASE=$passphrase
     # The encoder starts here. belacoder writes every change to the same file, for metrics.py.
     echo "$((MAX_KBPS * 1000))" > /run/forwarder/encoder.new &&
       mv /run/forwarder/encoder.new /run/forwarder/encoder
-    belacoder /run/forwarder/pipeline 127.0.0.1 "$LOCAL_PORT" -l "$LATENCY_MS" -b /run/forwarder/bitrate "${belacoder_streamid[@]}"
+    # belacoder reads the passphrase from SRT_PASSPHRASE itself. run is a subshell, the export ends with it.
+    [ -n "$passphrase" ] && export SRT_PASSPHRASE=$passphrase
+    SECRET_STREAMID=$streamid LD_PRELOAD=/usr/local/lib/secret-args.so \
+      belacoder /run/forwarder/pipeline 127.0.0.1 "$LOCAL_PORT" -l "$LATENCY_MS" -b /run/forwarder/bitrate \
+      "${belacoder_streamid[@]}"
   else
-    ffmpeg -nostdin -hide_banner -loglevel error -rw_timeout 5000000 -analyzeduration 5000000 -i "$SOURCE_URL" \
-      -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 -flush_packets 1 \
+    SECRET_PASSPHRASE=$passphrase SECRET_STREAMID=$streamid SECRET_SOURCE_URL=$SOURCE_URL \
+      LD_PRELOAD=/usr/local/lib/secret-args.so \
+      ffmpeg -nostdin -hide_banner -loglevel error -rw_timeout 5000000 -analyzeduration 5000000 \
+      -i @@SECRET_SOURCE_URL@@ -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 -flush_packets 1 \
       -latency "$((LATENCY_MS * 1000))" -pkt_size 1316 "${ffmpeg_streamid[@]}" "${progress[@]}" -f mpegts "$target" |
       while IFS='=' read -r key value; do
         # How much went out, for metrics.py. Read while it is empty, it would look like a new start.
@@ -289,7 +329,7 @@ say "forwarding with $MODE, ${LATENCY_MS} ms SRT latency"
 last=
 while :; do
   start=$SECONDS
-  run 2> /run/forwarder/run.log &
+  { run 2>&1 >&3 3>&- | hide > /run/forwarder/run.log; } 3>&1 &
   wait $!
   ran=$((SECONDS - start))
   # One line per change. Lines with a URL are left out because a URL can hold a password.
