@@ -49,10 +49,10 @@ All settings are environment variables.
 | `SRT_URL` | | `srt://host:port?streamid=…&passphrase=…`, for `srt` |
 | `SRTLA_URL` | | `srtla://host:port?streamid=…&passphrase=…`, for `srtla` and `adapt` |
 | `ADDITIONAL_ADDRESSES` | `none` | One entry for each further line, separated by commas: `address [name] [weight]`, see [Further lines](#further-lines) |
-| `LATENCY_MS` | `2000` | SRT latency. Longer outages are covered, with more delay |
-| `ADAPT_LATENCY_MS` | `LATENCY_MS` | The same, only for `adapt` |
-| `MAX_KBPS`, `MIN_KBPS` | `6000`, `1500` | Only for `adapt`: highest and lowest video bitrate |
-| `FPS`, `PRESET` | `60`, `superfast` | Only for `adapt`: frame rate and x264 preset |
+| `LATENCY_MS` | `2000` | SRT latency in whole milliseconds, up to 120000. Longer outages are covered, with more delay |
+| `ADAPT_LATENCY_MS` | `LATENCY_MS` | The same, only for `adapt`, from 100 to 10000 |
+| `MAX_KBPS`, `MIN_KBPS` | `6000`, `1500` | Only for `adapt`: highest and lowest video bitrate, from 300 to 30000 |
+| `FPS`, `PRESET` | `60`, `superfast` | Only for `adapt`: whole frames per second and x264 preset |
 | `LOCAL_PORT` | `6000` | Port inside the host, different for every stream in the same network |
 | `METRICS_PORT` | `9099` | Port of the metrics, different for every stream in the same network |
 | `STREAM_STATUS_ID` | | Random, persistent ID for this forwarder. Enables [IRL Commons reports](#irl-commons-reports) |
@@ -62,8 +62,9 @@ All settings are environment variables.
 | `MOBLINK_PASSWORD`, `LAN_GATEWAY` | | Only with `MOBLINK=on` |
 | `MOBLINK_PORT`, `MOBLINK_WEIGHT` | `7777`, `1` | Only with `MOBLINK=on`. `MOBLINK_WEIGHT` is the weight of every relay |
 
-If a forwarding setting is invalid, the forwarder sends nothing. The log prefixes the setting with the stream name.
-For example, `main_srtla_url` is the `SRTLA_URL` of the stream `main`. The value itself is never printed.
+If a forwarding setting is invalid, the forwarder sends nothing. The log names the mode, the addresses and the further
+lines with the stream name in front. For example, `main_srtla_url` is the `SRTLA_URL` of the stream `main`. The other
+settings have the names in the table. The value itself is never printed.
 Check the settings without starting the stream with this command.
 
 ```bash
@@ -71,8 +72,9 @@ docker compose run --rm forwarder check
 ```
 
 A latency or a `mode` in an address is ignored: `LATENCY_MS` decides, and the stream always calls the receiver. A
-passphrase has 10 to 79 characters and can't contain `+`, `%` or `&`. If `pbkeylen` is set, it has to be in bytes (`0`,
-`16`, `24` or `32`).
+passphrase has 10 to 79 characters, can't contain `+`, `%` or `&` and can't start or end with a space. If `pbkeylen` is
+set, it has to be in bytes (`0`, `16`, `24` or `32`). A stream ID has at most 512 characters. `passphrase`, `pbkeylen`
+and `streamid` are written in lowercase. No address can contain a line break.
 
 If the receiver stops answering and its name leads to a new address, the stream starts again there by itself.
 

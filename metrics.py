@@ -26,8 +26,16 @@ RUN = Path("/run/forwarder")
 MODE = os.environ.get("MODE", "")
 if MODE not in ("off", "srt", "srtla", "adapt"):
     MODE = "invalid"
-METRICS_PORT = int(os.environ.get("METRICS_PORT", "9099"))
-SRTLA_PORT = int(os.environ.get("LOCAL_PORT", "6000"))
+
+
+def port(name, default):
+    """The port, or None if the setting can't be one. forward.sh says so, and the state is still in the file."""
+    value = os.environ.get(name) or default
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,4}", value) and int(value) <= 65535 else None
+
+
+METRICS_PORT = port("METRICS_PORT", "9099")
+SRTLA_PORT = port("LOCAL_PORT", "6000")
 OFF, NOT_SENDING, SENDING, WRONG_SETTING = range(4)
 
 HELP = {
@@ -65,6 +73,8 @@ def read_number(name):
 def links():
     """What srtla_send reports, as {address: {metric: value}}."""
     found: defaultdict[str, dict[str, float]] = defaultdict(dict)
+    if not SRTLA_PORT:
+        return found
     connection = http.client.HTTPConnection("127.0.0.1", SRTLA_PORT, timeout=1)
     try:
         connection.request("GET", "/metrics")
@@ -368,7 +378,7 @@ def main():
                 if not write_failed:
                     print("Could not write JSON reports", file=sys.stderr)
                 write_failed = True
-        if not server:
+        if not server and METRICS_PORT:
             # The port can be taken for a moment after a restart. The stream itself doesn't need it.
             try:
                 server = Server(("", METRICS_PORT), Handler)

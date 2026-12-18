@@ -201,6 +201,23 @@ class IntegrationTest(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
+    def test_a_wrong_port_does_not_end_the_metrics(self):
+        for value, port in [
+            ("", 9099),
+            ("1", 1),
+            ("65535", 65535),
+            ("0", None),
+            ("65536", None),
+            ("http", None),
+            ("9099\n", None),
+            ("9" * 5000, None),
+        ]:
+            with self.subTest(value=value), patch.dict(os.environ, METRICS_PORT=value):
+                self.assertEqual(metrics.port("METRICS_PORT", "9099"), port)
+        (self.run_dir / "wrong").touch()
+        with patch.object(metrics, "SRTLA_PORT", None):
+            self.assertIn("stream_forwarder_state 3\n", metrics.Stream().page())
+
     def test_bad_settings_fail_closed(self):
         self.assertEqual(metrics.report_settings(), (None, None))
         for settings in [
