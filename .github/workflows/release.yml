@@ -45,6 +45,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The tags of a published version must keep the images that its release has the source of. Without a release the
+      # job can run again.
+      - name: Not published yet
+        run: |
+          published=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "$GITHUB_REF_NAME" <<< "$published"; then
+            echo "::error::$GITHUB_REF_NAME has a release already, use a new version"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

@@ -5,6 +5,7 @@
 # Ubuntu's servers drop a version when the next one comes out. Those come from Launchpad, which keeps them all.
 # Needs docker and curl.
 set -euo pipefail
+shopt -s inherit_errexit
 export LC_ALL=C
 image=${1:?usage: sources.sh image [directory|--size]}
 out=${2:-sources}
@@ -14,6 +15,7 @@ trap 'rm -rf "$work"' EXIT
 # file name, size, checksum and address of every file, and a line "missing source=version" for dropped versions
 docker run --rm -i -u 0 --entrypoint bash "$image" -s > "$work/list" << 'IN'
 set -euo pipefail
+shopt -s inherit_errexit
 export LC_ALL=C
 sed -i "s/^Types: deb$/Types: deb deb-src/" /etc/apt/sources.list.d/ubuntu.sources
 apt-get update > /dev/null

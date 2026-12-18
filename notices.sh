@@ -3,6 +3,7 @@
 # usage: notices.sh [directory for downloads]
 # Run it again after changing either version in the Dockerfile. Needs cargo, curl, dpkg-deb, git and python3.
 set -euo pipefail
+shopt -s inherit_errexit
 here=$(cd "$(dirname "$0")" && pwd)
 work=${1:-$(mktemp -d)}
 raw=https://raw.githubusercontent.com
