@@ -58,6 +58,7 @@ ADD --checksum=sha256:6d8823b1fb9a30576214cb7cb68fab8c2d395b166315e37fa756400ae0
     /usr/local/bin/moblink-streamer
 COPY --from=belacoder /src/belacoder/belacoder /usr/local/bin/
 COPY --chmod=755 forward.sh metrics.py moblink.sh test-picture.sh /usr/local/bin/
+COPY reports.py /usr/local/bin/
 # Licences and the source of belacoder as it was built here.
 COPY --from=belacoder /src/belacoder-source.tar.xz /usr/share/doc/stream-forwarder/
 COPY LICENSE THIRD_PARTY.md notices /usr/share/doc/stream-forwarder/

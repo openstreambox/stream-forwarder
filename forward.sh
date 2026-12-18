@@ -12,6 +12,8 @@ set -u
 : "${ADDITIONAL_ADDRESSES:=}" "${SECOND_ADDRESS:=}"
 : "${LATENCY_MS:=2000}" "${LOCAL_PORT:=6000}" "${METRICS_PORT:=9099}"
 export LOCAL_PORT METRICS_PORT
+# Only the metrics process needs the optional read token.
+export -n STREAM_STATUS_TOKEN
 [ "$MODE" = adapt ] && LATENCY_MS=${ADAPT_LATENCY_MS:-$LATENCY_MS}
 trap 'trap - TERM INT; kill 0; exit 0' TERM INT
 # The files in /run/forwarder can hold the source URL. Only this user reads them.
@@ -122,7 +124,7 @@ wrong=$(wrong_setting)
 if [ "${1:-}" = check ]; then
   # So a deployment can ask before it replaces a running container.
   echo -n "${wrong:+$wrong$'\n'}"
-  [ -z "$wrong" ]
+  [ -z "$wrong" ] && STREAM_STATUS_TOKEN=${STREAM_STATUS_TOKEN:-} metrics.py check
   exit
 fi
 [ -n "$wrong" ] && : > /run/forwarder/wrong
@@ -142,7 +144,7 @@ if [ "$MOBLINK" = on ]; then
 fi
 
 while :; do
-  metrics.py
+  STREAM_STATUS_TOKEN=${STREAM_STATUS_TOKEN:-} metrics.py
   sleep 5
 done &
 

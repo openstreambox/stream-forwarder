@@ -46,6 +46,7 @@ jobs:
           ruff check --output-format=github
           ruff format --check
           mypy
+          python3 -m unittest
       - name: Shell
         if: ${{ !cancelled() }}
         run: |

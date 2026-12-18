@@ -21,10 +21,11 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "PL", "RUF"]
-ignore = ["PLR2004"]
+# Magic values and argument counts are judged in review
+ignore = ["PLR2004", "PLR0913", "PLR0917"]
 
 [tool.mypy]
-files = ["metrics.py"]
+files = ["metrics.py", "reports.py"]
 python_version = "3.12"
 check_untyped_defs = true
 strict_equality = true
