@@ -20,8 +20,9 @@ while :; do
   sleep 1
 done &
 
-# srtla_send reads its address list again on SIGHUP. The fixed lines stay first, the relays follow.
-last=
+# srtla_send reads its address list again on SIGHUP. The fixed lines stay first, the relays follow. The first round
+# always writes the list: a helper that ended can have left relays in it whose tunnels went with its streamer.
+last=-
 while sleep 0.5; do
   rules=$(ip rule)
   relays=$(ip -o -4 addr show up | awk '$2 ~ /^mob[0-9]+-/ { sub("/.*", "", $4); print $4, $2 }' | sort |
