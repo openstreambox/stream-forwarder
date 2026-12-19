@@ -22,19 +22,32 @@ done &
 
 # srtla_send reads its address list again on SIGHUP. The fixed lines stay first, the relays follow. The first round
 # always writes the list: a helper that ended can have left relays in it whose tunnels went with its streamer.
-last=-
+# Both lists go in whole or not at all: a list cut short, on a full /run for one, would leave srtla_send without its
+# lines at its next start. The one in use then stays, and the next round tries again.
+write_lists() {
+  local fixed a
+  fixed=$(cat $run/fixed) || return
+  {
+    printf '%s\n' "$fixed" || return
+    while read -r a _; do
+      if [ -n "$a" ]; then printf '%s %s\n' "$a" "$MOBLINK_WEIGHT" || return; fi
+    done <<< "$1"
+  } > $run/uplinks.new && printf '%s\n' "$1" > $run/relays.new &&
+    mv $run/relays.new $run/relays && mv $run/uplinks.new $run/uplinks
+}
+last=- failed=
 while sleep 0.5; do
   rules=$(ip rule)
   relays=$(ip -o -4 addr show up | awk '$2 ~ /^mob[0-9]+-/ { sub("/.*", "", $4); print $4, $2 }' | sort |
     while read -r a n; do [[ $rules == *"from $a lookup"* ]] && echo "$a $n"; done)
   [ "$relays" = "$last" ] && continue
-  echo "$relays" > $run/relays.new
-  mv $run/relays.new $run/relays
-  {
-    cat $run/fixed
-    while read -r a _; do [ -n "$a" ] && echo "$a $MOBLINK_WEIGHT"; done <<< "$relays"
-  } > $run/uplinks.new
-  mv $run/uplinks.new $run/uplinks
+  if ! write_lists "$relays"; then
+    rm -f $run/uplinks.new $run/relays.new
+    [ -n "$failed" ] || say "could not write the relay list, trying again"
+    failed=1
+    continue
+  fi
+  failed=
   pkill -HUP -x srtla_send
   say "relays in use: $(tr '\n' ',' <<< "${relays:-none}")"
   last=$relays
