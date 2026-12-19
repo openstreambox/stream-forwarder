@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS ubuntu
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS ubuntu
 # SNAPSHOT=20261217T000000Z installs the packages as they were at that time. Slower, so it is off by default.
 ARG SNAPSHOT=
 ARG DEBIAN_FRONTEND=noninteractive
