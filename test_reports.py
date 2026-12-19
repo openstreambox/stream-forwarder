@@ -300,6 +300,20 @@ class IntegrationTest(unittest.TestCase):
             self.assertNotIn(name, text)
             self.assertNotIn(json.dumps(name)[1:-1], json.dumps(status))
 
+    def test_a_skipped_further_line_is_down(self):
+        stream = metrics.Stream()
+        (self.run_dir / "fixed").write_text("192.0.2.1 10\n192.0.2.3 1\n")
+        (self.run_dir / "names").write_text("\ncell-b\n")
+        # Someone else had these addresses at the start. A name that can't be a label falls back to the place.
+        (self.run_dir / "skipped").write_text("192.0.2.2 cell-a\n192.0.2.4 cell-b\n\n")
+        link = {"up": 1, "stall_gated": 0, "bitrate_bytes_per_second": 256, "srtla_ack_entries_total": 9}
+        with patch.object(metrics, "links", return_value=dict.fromkeys(["192.0.2.1", "192.0.2.3"], link)):
+            text = stream.page()
+        lines = re.findall(r'^stream_forwarder_line_up\{line="([^"]*)"\} (\d)$', text, re.M)
+        self.assertEqual(lines, [("main", "1"), ("cell-b", "1"), ("cell-a", "0"), ("line 4", "0")])
+        self.assertEqual(stream.observed["line-3"], None)
+        self.assertIn("stream_forwarder_state 2", text)
+
     def test_partial_or_failed_scrape_is_unknown(self):
         (self.run_dir / "fixed").write_text("192.0.2.1 10\n")
         stream = metrics.Stream()

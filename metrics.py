@@ -150,6 +150,17 @@ class Stream:
             else:
                 taken.add(name.lower())
             result.append((address, name or default, default.replace(" ", "-"), name or None))
+        # Further lines whose address someone else had at the start. srtla_send doesn't know them, so they stay down.
+        for line in read("skipped").splitlines():
+            if not line.split():
+                continue
+            address, _, name = line.partition(" ")
+            default = next(defaults)
+            if not valid_name(name) or name.lower() in taken:
+                name = ""
+            else:
+                taken.add(name.lower())
+            result.append((address, name or default, default.replace(" ", "-"), name or None))
         used = {label for _, label, _, _ in result}
 
         relays = re.findall(r"^(\S+) (mob\d+-(.*))", read("relays"), re.M)

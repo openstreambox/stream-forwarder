@@ -364,7 +364,7 @@ srtla | adapt)
   done
   # Each address once, written the way ip writes it (192.0.2.07 is 192.0.2.7), and not the main line again.
   wrong_lines > /dev/null
-  lines=() line_names=() line_weights=()
+  lines=() line_names=() line_weights=() skipped=()
   for i in "${!additional[@]}"; do
     IFS=. read -r b1 b2 b3 b4 <<< "${additional[i]}"
     a=$((10#$b1)).$((10#$b2)).$((10#$b3)).$((10#$b4))
@@ -390,6 +390,7 @@ srtla | adapt)
       if [[ $(ip neigh show "$a" dev eth0) == *lladdr* ]]; then
         shown="${line_names[i]:+${line_names[i]} ($a)}"
         say "${shown:-$a in $addresses_field} is already in use on the LAN, going on without that line"
+        skipped+=("$a ${line_names[i]}")
       else
         ip addr add "$a/32" dev eth0
         announce "$a"
@@ -406,6 +407,9 @@ srtla | adapt)
   } > /run/forwarder/uplinks.new
   printf '%s\n' "" "${line_names[@]}" > /run/forwarder/names.new
   mv /run/forwarder/names.new /run/forwarder/names
+  # Lines that were left out still count as down, or monitoring would not miss them
+  printf '%s\n' "${skipped[@]}" > /run/forwarder/skipped.new
+  mv /run/forwarder/skipped.new /run/forwarder/skipped
   # So the addresses in the messages of srtla_send can be told apart by name
   shown="main $main weight 10"
   for i in "${!lines[@]}"; do
