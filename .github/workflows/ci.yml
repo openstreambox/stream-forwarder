@@ -84,3 +84,5 @@ jobs:
           docker build --tag stream-forwarder:ci .
       - name: Smoke test
         run: tests/smoke.sh stream-forwarder:ci
+      - name: File modes with umask 077
+        run: tests/modes.sh
