@@ -24,12 +24,15 @@ build() {
   if [ -n "$push" ]; then
     docker buildx build --target "$1" "${labels[@]}" --provenance mode=max --sbom true --metadata-file "$work/$1.json" \
       --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" . >&2
-    # Checked here, before the next build pushes anything. errexit sees a failed $(…) in an assignment, not in the
-    # arguments of echo.
+    # Checked here, before the next build pushes anything, and in Python: $(…) drops trailing newlines and every NUL
+    # from what it reads, so a check in Bash would pass a digest that has them.
     local digest
-    digest=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("containerimage.digest", ""))' \
-      "$work/$1.json")
-    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for the pushed $1 image" >&2 && exit 1; }
+    digest=$(python3 -c '
+import json, re, sys
+digest = json.load(open(sys.argv[1])).get("containerimage.digest")
+if not (isinstance(digest, str) and re.fullmatch("sha256:[0-9a-f]{64}", digest)):
+    sys.exit(f"no digest for the pushed {sys.argv[2]} image: {digest!r} is not sha256:<64 lowercase hex digits>")
+print(digest)' "$work/$1.json" "$1") || exit 1
     echo "$image@$digest"
   else
     docker buildx build --target "$1" "${labels[@]}" --load --tag "stream-forwarder:$version-$1" . >&2
