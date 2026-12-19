@@ -66,7 +66,10 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(metadata=metadata):
                 code, said, log = self.release("2026.01.31", "push", metadata=metadata)
                 self.assertNotEqual(code, 0)
+                self.assertIn("no digest for the pushed base image", said)
                 self.assertNotIn("built", said)
+                # The base image has no digest, so the forwarder image is neither built nor pushed.
+                self.assertNotIn("--target forwarder", log)
                 self.assertNotIn("smoke", log)
 
     def test_a_local_run_checks_what_it_built(self):

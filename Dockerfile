@@ -21,7 +21,7 @@ RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o /secret-args.so /src/secret-a
 FROM ubuntu AS base
 LABEL org.opencontainers.image.source=https://github.com/openstreambox/stream-forwarder
 # Only needed for a screen, a desktop or speech. The packages that bring them along stay registered.
-COPY dpkg-excludes /etc/dpkg/dpkg.cfg.d/stream-forwarder
+COPY --chmod=644 dpkg-excludes /etc/dpkg/dpkg.cfg.d/stream-forwarder
 # ca-certificates is for rtmps:// sources in adapt. iproute2, procps and python3 are for the scripts.
 # The Moblink streamer also calls `ip`, for one tunnel per relay.
 RUN --mount=type=bind,from=certificates,source=/ca.crt,target=/run/ca.crt set -eu; \
@@ -57,11 +57,12 @@ ADD --checksum=sha256:6d8823b1fb9a30576214cb7cb68fab8c2d395b166315e37fa756400ae0
     https://github.com/datagutt/moblink-rust/releases/download/v1.1.0/moblink-streamer-x86_64-unknown-linux-musl \
     /usr/local/bin/moblink-streamer
 COPY --from=belacoder /src/belacoder/belacoder /usr/local/bin/
+# Files from the checkout get an explicit mode: in a checkout made with umask 077 they are 0600, see tests/modes.sh.
 COPY --chmod=755 forward.sh metrics.py moblink.sh test-picture.sh /usr/local/bin/
-COPY reports.py /usr/local/bin/
+COPY --chmod=644 reports.py /usr/local/bin/
 # Licences and the source of belacoder as it was built here.
 COPY --from=belacoder /src/belacoder-source.tar.xz /usr/share/doc/stream-forwarder/
-COPY LICENSE THIRD_PARTY.md notices /usr/share/doc/stream-forwarder/
+COPY --chmod=644 LICENSE THIRD_PARTY.md notices /usr/share/doc/stream-forwarder/
 
 USER nobody
 ENTRYPOINT ["/bin/bash", "/usr/local/bin/forward.sh"]
