@@ -40,7 +40,8 @@ while sleep 0.5; do
   rules=$(ip rule)
   relays=$(ip -o -4 addr show up | awk '$2 ~ /^mob[0-9]+-/ { sub("/.*", "", $4); print $4, $2 }' | sort |
     while read -r a n; do [[ $rules == *"from $a lookup"* ]] && echo "$a $n"; done)
-  [ "$relays" = "$last" ] && continue
+  # After a failure one of the two lists can be new and the other old: write them again even if nothing changed since
+  [ "$relays" = "$last" ] && [ -z "$failed" ] && continue
   if ! write_lists "$relays"; then
     rm -f $run/uplinks.new $run/relays.new
     [ -n "$failed" ] || say "could not write the relay list, trying again"

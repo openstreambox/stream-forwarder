@@ -20,6 +20,8 @@ STUBS = {
 esac""",
     "pkill": 'echo "$*" >> "$STUB/pkill"',
     "moblink-streamer": "exec sleep 600",
+    # Fails the move of a new uplinks list while $STUB/no-uplinks is there
+    "mv": '[ -e "$STUB/no-uplinks" ] && [ "${2##*/}" = uplinks ] && exit 1\nexec /bin/mv "$@"',
 }
 
 
@@ -69,13 +71,19 @@ class RelayListTest(unittest.TestCase):
         hups = self.dir / "pkill"
         return hups.read_text().count("-HUP -x srtla_send") if hups.exists() else 0
 
-    def wait_for(self, uplinks, reloads):
+    def wait_for(self, uplinks, reloads=None):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if (self.run_dir / "uplinks").read_text() == uplinks and self.reloads() == reloads:
+            if (self.run_dir / "uplinks").read_text() == uplinks and reloads in (None, self.reloads()):
                 return
             time.sleep(0.1)
         self.assertEqual(((self.run_dir / "uplinks").read_text(), self.reloads()), (uplinks, reloads))
+
+    def wait_for_relays(self, relays):
+        deadline = time.monotonic() + 10
+        while (self.run_dir / "relays").read_text() != relays and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual((self.run_dir / "relays").read_text(), relays)
 
     def test_a_list_that_cant_be_written_leaves_the_one_in_use(self):
         # No fixed lines to read: the list in use stays, nothing reloads
@@ -95,6 +103,23 @@ class RelayListTest(unittest.TestCase):
         self.wait_for(FIXED, 2)
         self.assertEqual((self.run_dir / "relays").read_text(), "\n")
         self.assertFalse((self.run_dir / "relays.new").exists())
+
+    def test_a_list_half_written_is_written_again(self):
+        (self.run_dir / "fixed").write_text(FIXED)
+        self.relay(False)
+        self.wait_for(FIXED)
+        self.wait_for_relays("\n")
+        reloads = self.reloads()
+        # A relay comes: its relays list goes in, the uplinks list doesn't
+        (self.dir / "no-uplinks").touch()
+        self.relay(True)
+        self.wait_for_relays("10.0.0.2 mob1-Phone\n")
+        # It goes again before a round succeeded, so the scan is the same as the last list written whole
+        self.relay(False)
+        (self.dir / "no-uplinks").unlink()
+        self.wait_for_relays("\n")
+        self.wait_for(FIXED)
+        self.assertGreater(self.reloads(), reloads)
 
 
 if __name__ == "__main__":
