@@ -105,19 +105,26 @@ wrong_number() {
   echo "$1 has to be a whole number from $2 to $3"
 }
 
-# The settings that belong to one host and not to one address: ports, and what Moblink needs
+# The settings that belong to one host and not to one address: ports, and what Moblink needs. srt opens neither the
+# port of srtla_send nor that of the relays, so it only needs the route over the LAN.
 wrong_host_setting() {
-  wrong_number LOCAL_PORT 1 65535 && return
-  if [ "$METRICS_PORT" = "$LOCAL_PORT" ]; then
-    echo "LOCAL_PORT and METRICS_PORT have to be different"
-  elif [ "$MOBLINK" = off ]; then
+  if [ "$MODE" != srt ]; then
+    wrong_number LOCAL_PORT 1 65535 && return
+    if [ "$METRICS_PORT" = "$LOCAL_PORT" ]; then
+      echo "LOCAL_PORT and METRICS_PORT have to be different"
+      return
+    fi
+  fi
+  if [ "$MOBLINK" = off ]; then
     return
   elif [ "$MOBLINK" != on ]; then
     echo "MOBLINK has to be on or off"
-  elif [ -z "$MOBLINK_PASSWORD" ]; then
-    echo "MOBLINK=on needs a MOBLINK_PASSWORD"
   elif ! [[ $LAN_GATEWAY =~ $ipv4 ]]; then
     echo "MOBLINK=on needs an IPv4 address in LAN_GATEWAY"
+  elif [ "$MODE" = srt ]; then
+    return
+  elif [ -z "$MOBLINK_PASSWORD" ]; then
+    echo "MOBLINK=on needs a MOBLINK_PASSWORD"
   elif wrong_number MOBLINK_PORT 1 65535 || wrong_number MOBLINK_WEIGHT 1 10; then
     return
   elif [ "$MOBLINK_PORT" = "$METRICS_PORT" ] || [ "$MOBLINK_PORT" = "$LOCAL_PORT" ]; then

@@ -172,6 +172,18 @@ class SettingsTest(unittest.TestCase):
         ]:
             self.assert_refused(said, **{**self.moblink, **change})
 
+    def test_srt_needs_no_local_or_relay_port(self):
+        srt = {"MODE": "srt", "SRT_URL": "srt://192.0.2.1:4000"}
+        # srt opens neither the port of srtla_send nor that of the relays.
+        self.assert_passes(**srt, METRICS_PORT="6000")
+        self.assert_passes(**srt, LOCAL_PORT="0")
+        self.assert_passes(**srt, MOBLINK="on", LAN_GATEWAY="192.0.2.254")
+        self.assert_passes(**srt, **self.moblink, MOBLINK_PORT="9099", MOBLINK_WEIGHT="0")
+        # It still takes its route over the LAN.
+        self.assert_refused("MOBLINK has to be on or off", **srt, MOBLINK="yes")
+        self.assert_refused("MOBLINK=on needs an IPv4 address in LAN_GATEWAY", **srt, MOBLINK="on")
+        self.assert_refused(number("METRICS_PORT", 1, 65535), **srt, METRICS_PORT="0")
+
     def test_passphrase_and_stream_id(self):
         address = "srtla://192.0.2.1:5000?"
         for options in [
