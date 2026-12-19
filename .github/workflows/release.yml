@@ -48,10 +48,13 @@ jobs:
       # The tags of a published version must keep the images that its release has the source of. Without a release the
       # job can run again.
       - name: Not published yet
+        # Asks for this one tag. Only a clear "not found" lets the job go on, any other answer stops it.
         run: |
-          published=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
-          if grep -qxF "$GITHUB_REF_NAME" <<< "$published"; then
+          if answer=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
             echo "::error::$GITHUB_REF_NAME has a release already, use a new version"
+            exit 1
+          elif [ "$answer" != "release not found" ]; then
+            echo "::error::Could not ask GitHub whether $GITHUB_REF_NAME has a release: $answer"
             exit 1
           fi
         env:
