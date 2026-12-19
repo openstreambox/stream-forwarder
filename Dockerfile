@@ -50,8 +50,8 @@ RUN set -eu; cd /src; \
     make -C belacoder belacoder VERSION=6588b6b
 
 FROM base AS forwarder
-ADD --checksum=sha256:b8aba2508a9ae51a01c41ac1423c55b28d48800750bab79fd6dd8d70063bc0a5 \
-    https://github.com/irlserver/srtla_send/releases/download/v4.2.0/srtla_4.2.0_amd64.deb /tmp/srtla.deb
+ADD --checksum=sha256:1e832b5315246b005ceca8b7377b38636e0f0da4ab930b5a97860e4d7252e288 \
+    https://github.com/openstreambox/srtla-send-rs/releases/download/v4.3.0+git20261218.e4fa335.osb5/srtla_4.3.0+git20261218.e4fa335.osb5_amd64.deb /tmp/srtla.deb
 RUN dpkg -i /tmp/srtla.deb && rm /tmp/srtla.deb /var/log/dpkg.log && srtla_send -v
 ADD --checksum=sha256:6d8823b1fb9a30576214cb7cb68fab8c2d395b166315e37fa756400ae0ed92b4 --chmod=755 \
     https://github.com/datagutt/moblink-rust/releases/download/v1.1.0/moblink-streamer-x86_64-unknown-linux-musl \

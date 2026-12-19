@@ -3,7 +3,7 @@
 | Program | Version | Licence | Where it comes from |
 |---|---|---|---|
 | [belacoder](https://github.com/BELABOX/belacoder), © BELABOX project | 6588b6b, changed on 17 December 2026 with the two patches in this repository | GPL-3.0-or-later | Built here |
-| [srtla_send](https://github.com/irlserver/srtla_send), © Thomas Lekanger | 4.2.0 | MIT | Release package of the project |
+| [srtla_send](https://github.com/openstreambox/srtla-send-rs), © Thomas Lekanger | 4.3.0+git20261218.e4fa335.osb5, a fork of [irlserver/srtla_send](https://github.com/irlserver/srtla_send) by way of [CERALIVE/srtla-send-rs](https://github.com/CERALIVE/srtla-send-rs) | MIT | Release package of the fork |
 | [moblink-streamer](https://github.com/datagutt/moblink-rust), © Thomas Lekanger | 1.1.0 | MIT | Release file of the project |
 | [SRT](https://github.com/Haivision/srt) (libsrt-gnutls), © Haivision | 1.5.3 | MPL-2.0 | Ubuntu 24.04 |
 | [FFmpeg](https://ffmpeg.org) | 6.1.1 | GPL-2.0-or-later, as Ubuntu builds it | Ubuntu 24.04 |

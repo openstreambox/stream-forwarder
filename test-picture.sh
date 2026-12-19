@@ -3,6 +3,7 @@
 # Pass a publish URL as the first argument (or PUBLISH_URL) when the media server requires a publisher login,
 # so the forwarder's SOURCE_URL can stay read-only.
 set -euo pipefail
+shopt -s inherit_errexit
 target=${1:-${PUBLISH_URL:-${SOURCE_URL:?pass a publish URL or set PUBLISH_URL/SOURCE_URL}}}
 rate=${MAX_KBPS:-6000}k
 # The URL can hold a password. secret-args.so puts it in once ffmpeg runs, so the process list shows a placeholder,

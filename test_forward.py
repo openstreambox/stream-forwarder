@@ -1,10 +1,13 @@
-"""Run with python3 -m unittest. Checks how forward.sh reads ADDITIONAL_ADDRESSES, through its settings check."""
+"""Run with python3 -m unittest. Checks how forward.sh reads its settings, through its settings check."""
 
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 HERE = Path(__file__).resolve().parent
 BASH = shutil.which("bash") or "/bin/bash"
@@ -91,6 +94,157 @@ class AddressListTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(check(f"192.0.2.10 {name} 2"), (1, BAD_NAME.format(1) + "\n"))
         self.assertEqual(check("192.0.2.10 cell-a\n192.0.2.11 }"), (1, FIELD + " has to be on one line\n"))
+
+
+def number(name, low, high):
+    return f"{name} has to be a whole number from {low} to {high}"
+
+
+class SettingsTest(unittest.TestCase):
+    """Settings that would otherwise only fail once the stream should go out, or never say why."""
+
+    adapt: ClassVar = {"MODE": "adapt"}
+    moblink: ClassVar = {"MOBLINK": "on", "MOBLINK_PASSWORD": "synthetic", "LAN_GATEWAY": "192.0.2.254"}
+
+    def assert_passes(self, **settings):
+        with self.subTest(settings=settings):
+            self.assertEqual(check("", **settings), (0, ""))
+
+    def assert_refused(self, said, **settings):
+        with self.subTest(settings=settings):
+            # The whole output is a fixed text, so nothing of the value can be in it.
+            self.assertEqual(check("", **settings), (1, said + "\n"))
+
+    def test_settings_that_pass(self):
+        for settings in [
+            {"LATENCY_MS": "0"},
+            {"LATENCY_MS": "120000"},
+            # Compose passes a variable without a value on as an empty one.
+            {"LATENCY_MS": "", "LOCAL_PORT": "", "METRICS_PORT": "", "MOBLINK": ""},
+            {**self.adapt, "LATENCY_MS": "100"},
+            {**self.adapt, "LATENCY_MS": "10000", "MAX_KBPS": "8000", "MIN_KBPS": "3000", "FPS": "60"},
+            # adapt only looks at its own latency if it has one.
+            {**self.adapt, "LATENCY_MS": "20000", "ADAPT_LATENCY_MS": "2000"},
+            {**self.adapt, "MAX_KBPS": "3000", "MIN_KBPS": "3000", "PRESET": "veryfast"},
+            # Only adapt encodes.
+            {"MAX_KBPS": "1", "FPS": "59.94", "PRESET": "none"},
+            self.moblink,
+            {**self.moblink, "MOBLINK_PORT": "7778", "MOBLINK_WEIGHT": "10"},
+            # off looks at nothing but the port of its metrics.
+            {"MODE": "off", "MOBLINK": "on", "LATENCY_MS": "2s", "SRTLA_URL": "none"},
+        ]:
+            self.assert_passes(**settings)
+
+    def test_numbers(self):
+        for value in ["2s", "2000ms", "-1", "1.5", "0x7d0", "02000", " 2000", "2000\n", "120001", "9" * 30, "a[0]"]:
+            self.assert_refused(number("LATENCY_MS", 0, 120000), LATENCY_MS=value)
+        for value in ["0", "99", "10001", "2s"]:
+            self.assert_refused(number("LATENCY_MS", 100, 10000), **self.adapt, LATENCY_MS=value)
+            self.assert_refused(number("ADAPT_LATENCY_MS", 100, 10000), **self.adapt, ADAPT_LATENCY_MS=value)
+        for value in ["0", "65536", "http", "6000/udp"]:
+            self.assert_refused(number("LOCAL_PORT", 1, 65535), LOCAL_PORT=value)
+            self.assert_refused(number("METRICS_PORT", 1, 65535), METRICS_PORT=value)
+            self.assert_refused(number("METRICS_PORT", 1, 65535), MODE="off", METRICS_PORT=value)
+        self.assert_refused("LOCAL_PORT and METRICS_PORT have to be different", LOCAL_PORT="9099")
+
+    def test_encoder(self):
+        for value in ["299", "30001", "8M", ""]:
+            if value:
+                self.assert_refused(number("MAX_KBPS", 300, 30000), **self.adapt, MAX_KBPS=value)
+                self.assert_refused(number("MIN_KBPS", 300, 30000), **self.adapt, MIN_KBPS=value)
+        self.assert_refused("MIN_KBPS can't be higher than MAX_KBPS", **self.adapt, MAX_KBPS="3000", MIN_KBPS="3001")
+        for value in ["0", "59.94", "60000/1001", "241"]:
+            self.assert_refused(number("FPS", 1, 240), **self.adapt, FPS=value)
+        # The preset becomes a part of the pipeline.
+        for value in ["Superfast", "superfast ! fakesink", "fast\nslow", "9"]:
+            self.assert_refused("PRESET has to be an x264 preset from ultrafast to placebo", **self.adapt, PRESET=value)
+
+    def test_moblink(self):
+        for change, said in [
+            ({"MOBLINK": "yes"}, "MOBLINK has to be on or off"),
+            ({"MOBLINK_PASSWORD": ""}, "MOBLINK=on needs a MOBLINK_PASSWORD"),
+            ({"LAN_GATEWAY": ""}, "MOBLINK=on needs an IPv4 address in LAN_GATEWAY"),
+            ({"LAN_GATEWAY": "192.0.2.256"}, "MOBLINK=on needs an IPv4 address in LAN_GATEWAY"),
+            ({"MOBLINK_PORT": "70000"}, number("MOBLINK_PORT", 1, 65535)),
+            ({"MOBLINK_WEIGHT": "11"}, number("MOBLINK_WEIGHT", 1, 10)),
+            ({"MOBLINK_PORT": "9099"}, "MOBLINK_PORT has to be different from LOCAL_PORT and METRICS_PORT"),
+            ({"MOBLINK_PORT": "6000"}, "MOBLINK_PORT has to be different from LOCAL_PORT and METRICS_PORT"),
+        ]:
+            self.assert_refused(said, **{**self.moblink, **change})
+
+    def test_srt_needs_no_local_or_relay_port(self):
+        srt = {"MODE": "srt", "SRT_URL": "srt://192.0.2.1:4000"}
+        # srt opens neither the port of srtla_send nor that of the relays.
+        self.assert_passes(**srt, METRICS_PORT="6000")
+        self.assert_passes(**srt, LOCAL_PORT="0")
+        self.assert_passes(**srt, MOBLINK="on", LAN_GATEWAY="192.0.2.254")
+        self.assert_passes(**srt, **self.moblink, MOBLINK_PORT="9099", MOBLINK_WEIGHT="0")
+        # It still takes its route over the LAN.
+        self.assert_refused("MOBLINK has to be on or off", **srt, MOBLINK="yes")
+        self.assert_refused("MOBLINK=on needs an IPv4 address in LAN_GATEWAY", **srt, MOBLINK="on")
+        self.assert_refused(number("METRICS_PORT", 1, 65535), **srt, METRICS_PORT="0")
+
+    def test_passphrase_and_stream_id(self):
+        address = "srtla://192.0.2.1:5000?"
+        for options in [
+            "passphrase=" + "a" * 10,
+            "passphrase=" + "a" * 79,
+            # Only + % and & mean something else in an address.
+            "passphrase=a b#c=d?e/f\\g\"h'i$(j)`k`@@SECRET_STREAMID@@",
+            # 10 bytes
+            "passphrase=" + "\u00e4" * 5,
+            "streamid=" + "a" * 512,
+            "streamid=" + "%41" * 512,
+            "streamid=publish/a%20b&pbkeylen=32&passphrase=" + "a" * 32,
+        ]:
+            self.assert_passes(SRTLA_URL=address + options)
+        for options, said in [
+            ("passphrase=" + "a" * 9, "the passphrase in {} has to have 10 to 79 characters"),
+            ("passphrase=" + "a" * 80, "the passphrase in {} has to have 10 to 79 characters"),
+            # 80 bytes
+            ("passphrase=" + "\u00e4" * 40, "the passphrase in {} has to have 10 to 79 characters"),
+            ("passphrase=", "the passphrase in {} has to have 10 to 79 characters"),
+            ("passphrase=abcdefghij%20", "the passphrase in {} can't contain + or %"),
+            ("passphrase=abcde+fghij", "the passphrase in {} can't contain + or %"),
+            (
+                "passphrase=abcde&fghij",
+                "the options in {} have to look like name=value&name=value, and no value can contain a &",
+            ),
+            ("passphrase=abcdefghij ", "the passphrase in {} can't start or end with a space"),
+            ("passphrase= abcdefghij", "the passphrase in {} can't start or end with a space"),
+            # A line break copied along from a password manager
+            (
+                "passphrase=abcdefghij\n",
+                "{} can't contain line breaks, tabs or other control characters",
+            ),
+            ("Passphrase=abcdefghij", "passphrase in {} has to be written in lowercase"),
+            ("PBKEYLEN=16", "pbkeylen in {} has to be written in lowercase"),
+            ("StreamID=a", "streamid in {} has to be written in lowercase"),
+            ("pbkeylen=128", "pbkeylen in {} has to be 0, 16, 24 or 32"),
+            ("streamid=a%0Ab", "the stream ID in {} can't contain control characters"),
+            ("streamid=a%00b", "the stream ID in {} can't contain control characters"),
+            ("streamid=" + "a" * 513, "the stream ID in {} can't have more than 512 characters"),
+        ]:
+            self.assert_refused(said.format("t_srtla_url"), SRTLA_URL=address + options)
+
+
+class LogTest(unittest.TestCase):
+    def test_run_log_stays_small_and_ends_with_the_last_error(self):
+        script = (HERE / "forward.sh").read_text(encoding="utf-8")
+        [keep_log] = re.findall(r"^keep_log\(\) \{\n.*?^\}", script, re.MULTILINE | re.DOTALL)
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            function = keep_log.replace("/run/forwarder/run.log", str(log))
+            for lines, kept in [(0, 0), (1, 1), (999, 999), (1000, 1), (2500, 501)]:
+                with self.subTest(lines=lines):
+                    text = "".join(f"error {number} " + "x" * 2000 + "\n" for number in range(1, lines + 1))
+                    command = [BASH, "-c", f"{function}\nkeep_log"]
+                    subprocess.run(command, check=True, input=text, text=True, timeout=10)  # noqa: S603
+                    written = log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(written), kept)
+                    if kept:
+                        self.assertTrue(written[-1].startswith(f"error {lines} "))
+                        self.assertEqual(max(map(len, written)), 1000)
 
 
 if __name__ == "__main__":

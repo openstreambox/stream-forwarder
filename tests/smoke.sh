@@ -4,6 +4,7 @@
 # the same image receives both over SRT with a passphrase.
 # usage: tests/smoke.sh image
 set -euo pipefail
+shopt -s inherit_errexit
 image=${1:?usage: tests/smoke.sh image}
 mediamtx=bluenviron/mediamtx:1.22.1@sha256:6f34ff2cb70de9822abf090b51e9a99cebf90f763b764e2364931df9cc27219a
 name=smoke-$$

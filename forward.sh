@@ -11,10 +11,13 @@ set -u
 : "${STREAM:?}" "${MODE:=}" "${SOURCE_URL:=}" "${SRTLA_URL:=}" "${SRT_URL:=}" "${MOBLINK:=off}"
 : "${ADDITIONAL_ADDRESSES:=}" "${SECOND_ADDRESS:=}"
 : "${LATENCY_MS:=2000}" "${LOCAL_PORT:=6000}" "${METRICS_PORT:=9099}"
+: "${MAX_KBPS:=6000}" "${MIN_KBPS:=1500}" "${FPS:=60}" "${PRESET:=superfast}"
+: "${MOBLINK_PASSWORD:=}" "${MOBLINK_PORT:=7777}" "${MOBLINK_WEIGHT:=1}" "${LAN_GATEWAY:=}"
 export LOCAL_PORT METRICS_PORT
 # Only the metrics process needs the optional read token.
 export -n STREAM_STATUS_TOKEN
-[ "$MODE" = adapt ] && LATENCY_MS=${ADAPT_LATENCY_MS:-$LATENCY_MS}
+latency_field=LATENCY_MS
+[ "$MODE" = adapt ] && [ -n "${ADAPT_LATENCY_MS:-}" ] && LATENCY_MS=$ADAPT_LATENCY_MS latency_field=ADAPT_LATENCY_MS
 trap 'trap - TERM INT; kill 0; exit 0' TERM INT
 # The files in /run/forwarder can hold the source URL. Only this user reads them.
 umask 077
@@ -94,10 +97,62 @@ wrong_host() {
   fi
 }
 
+# whole VALUE MIN MAX: whether it is a whole number in that range, written without a sign or leading zeros
+whole() { [[ $1 =~ ^(0|[1-9][0-9]{0,6})$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+# wrong_number FIELD MIN MAX: says what the field has to be, fails if it is that
+wrong_number() {
+  whole "${!1}" "$2" "$3" && return 1
+  echo "$1 has to be a whole number from $2 to $3"
+}
+
+# The settings that belong to one host and not to one address: ports, and what Moblink needs. srt opens neither the
+# port of srtla_send nor that of the relays, so it only needs the route over the LAN.
+wrong_host_setting() {
+  if [ "$MODE" != srt ]; then
+    wrong_number LOCAL_PORT 1 65535 && return
+    if [ "$METRICS_PORT" = "$LOCAL_PORT" ]; then
+      echo "LOCAL_PORT and METRICS_PORT have to be different"
+      return
+    fi
+  fi
+  if [ "$MOBLINK" = off ]; then
+    return
+  elif [ "$MOBLINK" != on ]; then
+    echo "MOBLINK has to be on or off"
+  elif ! [[ $LAN_GATEWAY =~ $ipv4 ]]; then
+    echo "MOBLINK=on needs an IPv4 address in LAN_GATEWAY"
+  elif [ "$MODE" = srt ]; then
+    return
+  elif [ -z "$MOBLINK_PASSWORD" ]; then
+    echo "MOBLINK=on needs a MOBLINK_PASSWORD"
+  elif wrong_number MOBLINK_PORT 1 65535 || wrong_number MOBLINK_WEIGHT 1 10; then
+    return
+  elif [ "$MOBLINK_PORT" = "$METRICS_PORT" ] || [ "$MOBLINK_PORT" = "$LOCAL_PORT" ]; then
+    echo "MOBLINK_PORT has to be different from LOCAL_PORT and METRICS_PORT"
+  fi
+}
+
+# What adapt gives to belacoder and x264. The limits are those of belacoder.
+wrong_encoder_setting() {
+  wrong_number MAX_KBPS 300 30000 && return
+  wrong_number MIN_KBPS 300 30000 && return
+  if [ "$MIN_KBPS" -gt "$MAX_KBPS" ]; then
+    echo "MIN_KBPS can't be higher than MAX_KBPS"
+  elif wrong_number FPS 1 240; then
+    return
+  elif ! [[ $PRESET =~ ^(ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow|placebo)$ ]]; then
+    echo "PRESET has to be an x264 preset from ultrafast to placebo"
+  fi
+}
+
 # Says which setting the mode can't work with, never what is in it. Says nothing if all is well. The names are those of
 # the deployment, <stream>_srtla_url is the SRTLA_URL of that stream.
 wrong_setting() {
-  local scheme=srt form='srt://host:port?options' passphrase
+  local scheme=srt form='srt://host:port?options' passphrase wrong
+  # SRT counts the bytes of a passphrase, not its characters.
+  local LC_ALL=C
+  # Also needed in off, for the metrics
+  wrong_number METRICS_PORT 1 65535 && return
   # Receivers show their SRTLA address as srtla:// or srt://, both mean the same here.
   [ "$MODE" = srt ] || scheme='srt(la)?' form='srtla://host:port?options'
   case $MODE in
@@ -108,6 +163,11 @@ wrong_setting() {
     return
     ;;
   esac
+  wrong=$(wrong_host_setting)
+  if [ -n "$wrong" ]; then
+    echo "$wrong"
+    return
+  fi
   if [ -z "$url" ] || [ "${url,,}" = none ]; then
     echo "$MODE needs an address in $url_field"
     return
@@ -115,10 +175,12 @@ wrong_setting() {
     echo "$url_field has to look like $form"
     return
   fi
-  # SRT counts the bytes of a passphrase, not its characters.
-  local LC_ALL=C
-  local opt bad_pbkeylen=
-  if wrong_host "$url_field" "$url"; then
+  local opt name bad_pbkeylen=
+  if [[ $url == *[[:cntrl:]]* ]]; then
+    # A line break at the end is easily copied along. Programs would send it or cut the value off there.
+    echo "$url_field can't contain line breaks, tabs or other control characters"
+    return
+  elif wrong_host "$url_field" "$url"; then
     return
   elif [[ $url == *\?* && ${url#*\?} =~ (^|\&)[^=\&]+(\&|$) ]]; then
     echo "the options in $url_field have to look like name=value&name=value, and no value can contain a &"
@@ -128,6 +190,12 @@ wrong_setting() {
     local -a _opts
     IFS='&' read -ra _opts <<< "${url#*\?}"
     for opt in "${_opts[@]}"; do
+      name=${opt%%=*}
+      if [[ ${name,,} =~ ^(passphrase|pbkeylen|(srt_)?streamid)$ && $name != "${name,,}" ]]; then
+        # ffmpeg ignores names it doesn't know. The stream would go out without its passphrase.
+        echo "${name,,} in $url_field has to be written in lowercase"
+        return
+      fi
       case $opt in
       passphrase=*)
         passphrase=${opt#passphrase=}
@@ -137,6 +205,22 @@ wrong_setting() {
           return
         elif [ ${#passphrase} -lt 10 ] || [ ${#passphrase} -gt 79 ]; then
           echo "the passphrase in $url_field has to have 10 to 79 characters"
+          return
+        elif [[ $passphrase == [[:space:]]* || $passphrase == *[[:space:]] ]]; then
+          echo "the passphrase in $url_field can't start or end with a space"
+          return
+        fi
+        ;;
+      streamid=* | srt_streamid=*)
+        # %xx is one byte of the ID
+        opt=${opt#*=}
+        if [[ $opt =~ %([01][0-9A-Fa-f]|7[Ff]) ]]; then
+          echo "the stream ID in $url_field can't contain control characters"
+          return
+        fi
+        opt=${opt//%[0-9A-Fa-f][0-9A-Fa-f]/x}
+        if [ ${#opt} -gt 512 ]; then
+          echo "the stream ID in $url_field can't have more than 512 characters"
           return
         fi
         ;;
@@ -152,6 +236,16 @@ wrong_setting() {
     echo "${STREAM}_source_url has to look like rtmp://host:port/path, without spaces"
   elif wrong_host "${STREAM}_source_url" "$SOURCE_URL"; then
     return
+  fi
+  # belacoder takes no other latency, ffmpeg and SRT more than makes sense.
+  if [ "$MODE" = adapt ]; then
+    whole "$LATENCY_MS" 100 10000 || wrong="$latency_field has to be a whole number from 100 to 10000"
+    wrong=${wrong:-$(wrong_encoder_setting)}
+  elif ! whole "$LATENCY_MS" 0 120000; then
+    wrong="$latency_field has to be a whole number from 0 to 120000"
+  fi
+  if [ -n "$wrong" ]; then
+    echo "$wrong"
   elif [ "$MODE" != srt ]; then
     wrong_lines
   fi
@@ -166,7 +260,8 @@ if [ "${1:-}" = check ]; then
 fi
 [ -n "$wrong" ] && : > /run/forwarder/wrong
 
-if [ "$MOBLINK" = on ]; then
+# With a wrong setting or in off nothing is sent, so the routes can stay as Docker made them.
+if [ "$MOBLINK" = on ] && [ -z "$wrong" ] && [ "$MODE" != off ]; then
   # This container has two networks: the LAN (eth0) and a bridge to its own host (eth1). Docker publishes the metrics
   # port only if the bridge has the default route, but the stream has to leave over the LAN. So give the route to the
   # LAN and let only the answers of the metrics port take the bridge.
@@ -235,6 +330,16 @@ if [[ $rest == *\?* ]]; then
   fi
 fi
 
+# Docker gives this container a new MAC address whenever it is created. The gateway keeps the old one for a further
+# address and answers into the void for about 15 s. A question about the gateway itself, asked from that address, tells
+# everyone on the LAN the new one. That needs no rights beyond NET_ADMIN, unlike arping.
+announce() {
+  ip neigh del "$LAN_GATEWAY" dev eth0
+  ip route replace "$LAN_GATEWAY" dev eth0 src "$1"
+  echo > "/dev/udp/$LAN_GATEWAY/9"
+  ip route del "$LAN_GATEWAY" dev eth0
+} 2> /dev/null
+
 case $MODE in
 off)
   say "switched off"
@@ -259,7 +364,7 @@ srtla | adapt)
   done
   # Each address once, written the way ip writes it (192.0.2.07 is 192.0.2.7), and not the main line again.
   wrong_lines > /dev/null
-  lines=() line_names=() line_weights=()
+  lines=() line_names=() line_weights=() skipped=()
   for i in "${!additional[@]}"; do
     IFS=. read -r b1 b2 b3 b4 <<< "${additional[i]}"
     a=$((10#$b1)).$((10#$b2)).$((10#$b3)).$((10#$b4))
@@ -285,8 +390,10 @@ srtla | adapt)
       if [[ $(ip neigh show "$a" dev eth0) == *lladdr* ]]; then
         shown="${line_names[i]:+${line_names[i]} ($a)}"
         say "${shown:-$a in $addresses_field} is already in use on the LAN, going on without that line"
+        skipped+=("$a ${line_names[i]}")
       else
         ip addr add "$a/32" dev eth0
+        announce "$a"
         free+=("$a") free_names+=("${line_names[i]}") free_weights+=("${line_weights[i]}")
       fi
     done
@@ -300,6 +407,9 @@ srtla | adapt)
   } > /run/forwarder/uplinks.new
   printf '%s\n' "" "${line_names[@]}" > /run/forwarder/names.new
   mv /run/forwarder/names.new /run/forwarder/names
+  # Lines that were left out still count as down, or monitoring would not miss them
+  printf '%s\n' "${skipped[@]}" > /run/forwarder/skipped.new
+  mv /run/forwarder/skipped.new /run/forwarder/skipped
   # So the addresses in the messages of srtla_send can be told apart by name
   shown="main $main weight 10"
   for i in "${!lines[@]}"; do
@@ -314,7 +424,16 @@ srtla | adapt)
   cp /run/forwarder/uplinks.new /run/forwarder/fixed.new
   mv /run/forwarder/fixed.new /run/forwarder/fixed
   mv /run/forwarder/uplinks.new /run/forwarder/uplinks
-  [ "$MOBLINK" = on ] && moblink.sh "$ip" "$port" &
+  if [ "$MOBLINK" = on ]; then
+    while :; do
+      moblink.sh "$ip" "$port"
+      say "moblink.sh ended ($?), starting it again"
+      # Its streamer can still be there and would keep the port. Process names are cut to 15 characters.
+      pkill -f '/moblink\.sh '
+      pkill -x moblink-streame
+      sleep 1
+    done &
+  fi
   while :; do
     srtla_send --mode classic --listen-addr 127.0.0.1 --conn-timeout-ms 15000 --metrics-bind "127.0.0.1:$LOCAL_PORT" \
       "$LOCAL_PORT" "$ip" "$port" /run/forwarder/uplinks
@@ -338,7 +457,7 @@ srtla | adapt)
 esac
 
 if [ "$MODE" = adapt ]; then
-  printf '%s\n%s\n' "$((${MIN_KBPS:=1500} * 1000))" "$((${MAX_KBPS:=6000} * 1000))" > /run/forwarder/bitrate
+  printf '%s\n%s\n' "$((MIN_KBPS * 1000))" "$((MAX_KBPS * 1000))" > /run/forwarder/bitrate
   # GStreamer wants app/stream. A path of one part needs a slash at the very end, also behind ?user=…&pass=…
   source=$SOURCE_URL
   [[ ${source#*://*/} == */* ]] || source+=/
@@ -350,8 +469,8 @@ if [ "$MODE" = adapt ]; then
   queue="queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040"
   cat > /run/forwarder/pipeline << EOF
 rtmp2src location="$source" ! flvdemux name=demux
-demux.video ! $queue ! h264parse ! avdec_h264 ! videorate ! video/x-raw,framerate=${FPS:=60}/1 ! queue !
-x264enc speed-preset=${PRESET:=superfast} key-int-max=$((FPS * 2)) name=venc_kbps ! h264parse config-interval=-1 ! $queue ! mux.
+demux.video ! $queue ! h264parse ! avdec_h264 ! videorate ! video/x-raw,framerate=$FPS/1 ! queue !
+x264enc speed-preset=$PRESET key-int-max=$((FPS * 2)) name=venc_kbps ! h264parse config-interval=-1 ! $queue ! mux.
 demux.audio ! $queue ! aacparse ! mux.
 mpegtsmux name=mux ! appsink name=appsink sync=false
 EOF
@@ -396,12 +515,21 @@ run() {
   fi
 }
 
+# Copies its input to run.log and starts that file again every 1000 lines. ffmpeg can complain about every packet for
+# hours, and a full /run/forwarder would end the metrics and keep new relays out.
+keep_log() {
+  awk -v log_file=/run/forwarder/run.log '
+    BEGIN { printf "" > log_file }
+    NR % 1000 == 0 { close(log_file); printf "" > log_file }
+    { print substr($0, 1, 1000) > log_file; fflush(log_file) }'
+}
+
 say "forwarding with $MODE, ${LATENCY_MS} ms SRT latency"
 last=
 while :; do
   start=$SECONDS
   # Errors go to run.log, the rest to docker logs, both through hide.
-  { { run 2>&1 >&3 3>&- | hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw" > /run/forwarder/run.log; } 3>&1 |
+  { { run 2>&1 >&3 3>&- | hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw" | keep_log; } 3>&1 |
     hide "$SOURCE_URL" "$passphrase" "$streamid" "$streamid_raw"; } &
   wait $!
   ran=$((SECONDS - start))

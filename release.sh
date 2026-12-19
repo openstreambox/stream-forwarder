@@ -6,6 +6,8 @@
 # The images are pushed by digest first and only get their tags once everything is there. Pushing needs a
 # `docker login ghcr.io` and a buildx builder that can push attestations. Needs docker, curl and python3.
 set -euo pipefail
+# Without this a failed build inside $(build …) would go unnoticed, and an older image would be checked and released.
+shopt -s inherit_errexit
 version=${1:?usage: release.sh VERSION [push]}
 push=${2:-}
 image=${IMAGE:-ghcr.io/openstreambox/stream-forwarder}
@@ -30,6 +32,9 @@ build() {
 }
 base=$(build base)
 forwarder=$(build forwarder)
+for ref in "$base" "$forwarder"; do
+  [ -z "$push" ] || [[ $ref =~ @sha256:[0-9a-f]{64}$ ]] || { echo "no digest for a pushed image: $ref" >&2 && exit 1; }
+done
 echo "built $base and $forwarder"
 tests/smoke.sh "$forwarder"
 

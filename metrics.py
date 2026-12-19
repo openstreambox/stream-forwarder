@@ -26,8 +26,16 @@ RUN = Path("/run/forwarder")
 MODE = os.environ.get("MODE", "")
 if MODE not in ("off", "srt", "srtla", "adapt"):
     MODE = "invalid"
-METRICS_PORT = int(os.environ.get("METRICS_PORT", "9099"))
-SRTLA_PORT = int(os.environ.get("LOCAL_PORT", "6000"))
+
+
+def port(name, default):
+    """The port, or None if the setting can't be one. forward.sh says so, and the state is still in the file."""
+    value = os.environ.get(name) or default
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,4}", value) and int(value) <= 65535 else None
+
+
+METRICS_PORT = port("METRICS_PORT", "9099")
+SRTLA_PORT = port("LOCAL_PORT", "6000")
 OFF, NOT_SENDING, SENDING, WRONG_SETTING = range(4)
 
 HELP = {
@@ -65,6 +73,8 @@ def read_number(name):
 def links():
     """What srtla_send reports, as {address: {metric: value}}."""
     found: defaultdict[str, dict[str, float]] = defaultdict(dict)
+    if not SRTLA_PORT:
+        return found
     connection = http.client.HTTPConnection("127.0.0.1", SRTLA_PORT, timeout=1)
     try:
         connection.request("GET", "/metrics")
@@ -136,6 +146,17 @@ class Stream:
             name = given[n] if n < len(given) else ""
             # forward.sh only writes names that pass. Anything else here can't become a label.
             if n == 0 or not valid_name(name) or name.lower() in taken:
+                name = ""
+            else:
+                taken.add(name.lower())
+            result.append((address, name or default, default.replace(" ", "-"), name or None))
+        # Further lines whose address someone else had at the start. srtla_send doesn't know them, so they stay down.
+        for line in read("skipped").splitlines():
+            if not line.split():
+                continue
+            address, _, name = line.partition(" ")
+            default = next(defaults)
+            if not valid_name(name) or name.lower() in taken:
                 name = ""
             else:
                 taken.add(name.lower())
@@ -355,11 +376,19 @@ def main():
     if check:
         return 0
     stream, server = Stream(), None
-    write_failed = False
+    write_failed = file_failed = False
     while True:
         Handler.text = stream.page()
-        (RUN / "metrics.new").write_text(Handler.text, encoding="utf-8")
-        (RUN / "metrics.new").replace(RUN / "metrics")
+        # Starting again would count from 0 again, so go on without the file.
+        try:
+            (RUN / "metrics.new").write_text(Handler.text, encoding="utf-8")
+            (RUN / "metrics.new").replace(RUN / "metrics")
+        except OSError as error:
+            if not file_failed:
+                print(f"Could not write the metrics file: {error.strerror}", file=sys.stderr)
+            file_failed = True
+        else:
+            file_failed = False
         if reports:
             try:
                 publish(reports, stream)
@@ -368,7 +397,7 @@ def main():
                 if not write_failed:
                     print("Could not write JSON reports", file=sys.stderr)
                 write_failed = True
-        if not server:
+        if not server and METRICS_PORT:
             # The port can be taken for a moment after a restart. The stream itself doesn't need it.
             try:
                 server = Server(("", METRICS_PORT), Handler)
