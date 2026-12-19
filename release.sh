@@ -24,7 +24,13 @@ build() {
   if [ -n "$push" ]; then
     docker buildx build --target "$1" "${labels[@]}" --provenance mode=max --sbom true --metadata-file "$work/$1.json" \
       --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" . >&2
-    echo "$image@$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$work/$1.json")"
+    # Checked here, before the next build pushes anything. errexit sees a failed $(…) in an assignment, not in the
+    # arguments of echo.
+    local digest
+    digest=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("containerimage.digest", ""))' \
+      "$work/$1.json")
+    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for the pushed $1 image" >&2 && exit 1; }
+    echo "$image@$digest"
   else
     docker buildx build --target "$1" "${labels[@]}" --load --tag "stream-forwarder:$version-$1" . >&2
     echo "stream-forwarder:$version-$1"
@@ -32,9 +38,6 @@ build() {
 }
 base=$(build base)
 forwarder=$(build forwarder)
-for ref in "$base" "$forwarder"; do
-  [ -z "$push" ] || [[ $ref =~ @sha256:[0-9a-f]{64}$ ]] || { echo "no digest for a pushed image: $ref" >&2 && exit 1; }
-done
 echo "built $base and $forwarder"
 tests/smoke.sh "$forwarder"
 
