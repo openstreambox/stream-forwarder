@@ -5,8 +5,9 @@
 set -euo pipefail
 shopt -s inherit_errexit
 here=$(cd "$(dirname "$0")/.." && pwd)
-image=stream-forwarder-modes:$$
 work=$(mktemp -d)
+# A tag of its own, also next to other runs on the same daemon
+image=stream-forwarder-modes:${work##*/tmp.}
 trap 'docker image rm "$image" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*" >&2 && exit 1; }
 
@@ -18,4 +19,8 @@ paths=(/usr/local/bin /usr/local/lib /usr/share/doc/stream-forwarder /etc/dpkg/d
 unreadable=$(docker run --rm --network none --entrypoint find "$image" "${paths[@]}" \
   \( -type f ! -perm -o=r \) -o \( -type d ! -perm -o=rx \))
 [ -z "$unreadable" ] || fail "not readable for everyone after a build with umask 077: ${unreadable//$'\n'/ }"
+# Everything in /usr/local/bin is run by the image's user, apart from reports.py, which metrics.py imports.
+unrunnable=$(docker run --rm --network none --entrypoint find "$image" /usr/local/bin \
+  -type f ! -name reports.py ! -perm -o=x)
+[ -z "$unrunnable" ] || fail "not executable for everyone after a build with umask 077: ${unrunnable//$'\n'/ }"
 echo "ok: modes with umask 077"
