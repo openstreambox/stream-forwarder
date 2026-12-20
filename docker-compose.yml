@@ -29,6 +29,8 @@ services:
       STREAM_SESSION_ID: ${STREAM_SESSION_ID:-}
       STREAM_STATUS_TOKEN: ${STREAM_STATUS_TOKEN:-}
       LATENCY_MS: 2000
+      # Not for adapt. See the README before you lower it
+      SOURCE_TIMEOUT_MS: ${SOURCE_TIMEOUT_MS:-5000}
       # Only for adapt
       MAX_KBPS: &max_kbps 6000
       MIN_KBPS: 1500

@@ -128,10 +128,15 @@ class SettingsTest(unittest.TestCase):
             {**self.adapt, "MAX_KBPS": "3000", "MIN_KBPS": "3000", "PRESET": "veryfast"},
             # Only adapt encodes.
             {"MAX_KBPS": "1", "FPS": "59.94", "PRESET": "none"},
+            {"SOURCE_TIMEOUT_MS": ""},
+            {"SOURCE_TIMEOUT_MS": "1000"},
+            {"SOURCE_TIMEOUT_MS": "60000", "MODE": "srt", "SRT_URL": "srt://192.0.2.1:4000"},
+            # adapt doesn't read the source with ffmpeg.
+            {**self.adapt, "SOURCE_TIMEOUT_MS": "5s"},
             self.moblink,
             {**self.moblink, "MOBLINK_PORT": "7778", "MOBLINK_WEIGHT": "10"},
             # off looks at nothing but the port of its metrics.
-            {"MODE": "off", "MOBLINK": "on", "LATENCY_MS": "2s", "SRTLA_URL": "none"},
+            {"MODE": "off", "MOBLINK": "on", "LATENCY_MS": "2s", "SOURCE_TIMEOUT_MS": "5s", "SRTLA_URL": "none"},
         ]:
             self.assert_passes(**settings)
 
@@ -141,6 +146,9 @@ class SettingsTest(unittest.TestCase):
         for value in ["0", "99", "10001", "2s"]:
             self.assert_refused(number("LATENCY_MS", 100, 10000), **self.adapt, LATENCY_MS=value)
             self.assert_refused(number("ADAPT_LATENCY_MS", 100, 10000), **self.adapt, ADAPT_LATENCY_MS=value)
+        for value in ["0", "999", "60001", "5000000", "5s", "1.5", "-1000", "05000", "5000\n", "9" * 30, "a[0]"]:
+            for mode in [{}, {"MODE": "srt", "SRT_URL": "srt://192.0.2.1:4000"}]:
+                self.assert_refused(number("SOURCE_TIMEOUT_MS", 1000, 60000), **mode, SOURCE_TIMEOUT_MS=value)
         for value in ["0", "65536", "http", "6000/udp"]:
             self.assert_refused(number("LOCAL_PORT", 1, 65535), LOCAL_PORT=value)
             self.assert_refused(number("METRICS_PORT", 1, 65535), METRICS_PORT=value)
@@ -226,6 +234,44 @@ class SettingsTest(unittest.TestCase):
             ("streamid=" + "a" * 513, "the stream ID in {} can't have more than 512 characters"),
         ]:
             self.assert_refused(said.format("t_srtla_url"), SRTLA_URL=address + options)
+
+
+class CommandLineTest(unittest.TestCase):
+    def ffmpeg_arguments(self, *, full, **settings):
+        """What run gives to ffmpeg, with the defaults at the top of forward.sh. full: srt mode with a stream ID"""
+        script = (HERE / "forward.sh").read_text(encoding="utf-8")
+        defaults = re.findall(r"^: \"\$\{.*$", script, re.MULTILINE)
+        [run] = re.findall(r"^run\(\) \{\n.*?^\}", script, re.MULTILINE | re.DOTALL)
+        optional = re.findall(r"^ +((?:progress|ffmpeg_streamid)=\(-.*\))$", script, re.MULTILINE)
+        self.assertEqual(len(optional), 2)
+        arrays = optional if full else ["progress=()", "ffmpeg_streamid=()"]
+        with tempfile.TemporaryDirectory() as folder:
+            ffmpeg, written = Path(folder) / "ffmpeg", Path(folder) / "arguments"
+            ffmpeg.write_text(f"#!{BASH}\nprintf '%s\\0' \"$@\" > '{written}'\n", encoding="utf-8")
+            ffmpeg.chmod(0o755)
+            lines = [*defaults, *arrays, "passphrase= streamid= target=srt://target", run, "run"]
+            env = {"PATH": f"{folder}:{os.environ['PATH']}", "STREAM": "t", "MODE": "srtla", **settings}
+            command = [BASH, "-uc", "\n".join(lines)]
+            subprocess.run(command, check=True, env=env, capture_output=True, timeout=10)  # noqa: S603
+            return written.read_bytes().decode().split("\0")[:-1]
+
+    def test_source_timeout(self):
+        command = (
+            "-nostdin -hide_banner -loglevel error -rw_timeout {} -analyzeduration 5000000 -i @@SECRET_SOURCE_URL@@"
+            " -map 0:v:0 -map 0:a? -c copy -muxdelay 0 -muxpreload 0 -flush_packets 1 -latency 2000000 -pkt_size 1316{}"
+            " -f mpegts srt://target"
+        )
+        # ffmpeg takes microseconds.
+        for settings, timeout in [
+            ({}, "5000000"),
+            ({"SOURCE_TIMEOUT_MS": ""}, "5000000"),
+            ({"SOURCE_TIMEOUT_MS": "1000"}, "1000000"),
+            ({"SOURCE_TIMEOUT_MS": "60000"}, "60000000"),
+        ]:
+            with self.subTest(settings=settings):
+                self.assertEqual(self.ffmpeg_arguments(full=False, **settings), command.format(timeout, "").split())
+                options = " -srt_streamid @@SECRET_STREAMID@@ -progress pipe:1 -stats_period 0.5"
+                self.assertEqual(self.ffmpeg_arguments(full=True, **settings), command.format(timeout, options).split())
 
 
 class LogTest(unittest.TestCase):
