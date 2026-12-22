@@ -51,6 +51,7 @@ All settings are environment variables.
 | `ADDITIONAL_ADDRESSES` | `none` | One entry for each further line, separated by commas: `address [name] [weight]`, see [Further lines](#further-lines) |
 | `LATENCY_MS` | `2000` | SRT latency in whole milliseconds, up to 120000. Longer outages are covered, with more delay |
 | `ADAPT_LATENCY_MS` | `LATENCY_MS` | The same, only for `adapt`, from 100 to 10000 |
+| `SOURCE_TIMEOUT_MS` | `5000` | Not for `adapt`: how long the source can be silent, from 1000 to 60000, see below |
 | `MAX_KBPS`, `MIN_KBPS` | `6000`, `1500` | Only for `adapt`: highest and lowest video bitrate, from 300 to 30000 |
 | `FPS`, `PRESET` | `60`, `superfast` | Only for `adapt`: whole frames per second and x264 preset |
 | `LOCAL_PORT` | `6000` | Port inside the host, different for every stream in the same network |
@@ -75,6 +76,10 @@ A latency or a `mode` in an address is ignored: `LATENCY_MS` decides, and the st
 passphrase has 10 to 79 characters, can't contain `+`, `%` or `&` and can't start or end with a space. If `pbkeylen` is
 set, it has to be in bytes (`0`, `16`, `24` or `32`). A stream ID has at most 512 characters. `passphrase`, `pbkeylen`
 and `streamid` are written in lowercase. No address can contain a line break.
+
+When the source goes silent without closing its connection, the session at the receiver ends after about twice
+`SOURCE_TIMEOUT_MS`, so after 10 s by default. Shorten it only when a fallback is behind the forwarder: at `1000`, a
+stall of 2 s can already end the session.
 
 If the receiver stops answering and its name leads to a new address, the stream starts again there by itself.
 

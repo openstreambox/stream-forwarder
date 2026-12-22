@@ -10,7 +10,7 @@
 set -u
 : "${STREAM:?}" "${MODE:=}" "${SOURCE_URL:=}" "${SRTLA_URL:=}" "${SRT_URL:=}" "${MOBLINK:=off}"
 : "${ADDITIONAL_ADDRESSES:=}" "${SECOND_ADDRESS:=}"
-: "${LATENCY_MS:=2000}" "${LOCAL_PORT:=6000}" "${METRICS_PORT:=9099}"
+: "${LATENCY_MS:=2000}" "${SOURCE_TIMEOUT_MS:=5000}" "${LOCAL_PORT:=6000}" "${METRICS_PORT:=9099}"
 : "${MAX_KBPS:=6000}" "${MIN_KBPS:=1500}" "${FPS:=60}" "${PRESET:=superfast}"
 : "${MOBLINK_PASSWORD:=}" "${MOBLINK_PORT:=7777}" "${MOBLINK_WEIGHT:=1}" "${LAN_GATEWAY:=}"
 export LOCAL_PORT METRICS_PORT
@@ -243,6 +243,8 @@ wrong_setting() {
     wrong=${wrong:-$(wrong_encoder_setting)}
   elif ! whole "$LATENCY_MS" 0 120000; then
     wrong="$latency_field has to be a whole number from 0 to 120000"
+  else
+    wrong=$(wrong_number SOURCE_TIMEOUT_MS 1000 60000)
   fi
   if [ -n "$wrong" ]; then
     echo "$wrong"
@@ -504,9 +506,10 @@ run() {
   else
     SECRET_PASSPHRASE=$passphrase SECRET_STREAMID=$streamid SECRET_SOURCE_URL=$SOURCE_URL \
       LD_PRELOAD=/usr/local/lib/secret-args.so \
-      ffmpeg -nostdin -hide_banner -loglevel error -rw_timeout 5000000 -analyzeduration 5000000 \
-      -i @@SECRET_SOURCE_URL@@ -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 -flush_packets 1 \
-      -latency "$((LATENCY_MS * 1000))" -pkt_size 1316 "${ffmpeg_streamid[@]}" "${progress[@]}" -f mpegts "$target" |
+      ffmpeg -nostdin -hide_banner -loglevel error -rw_timeout "$((SOURCE_TIMEOUT_MS * 1000))" \
+      -analyzeduration 5000000 -i @@SECRET_SOURCE_URL@@ -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 \
+      -flush_packets 1 -latency "$((LATENCY_MS * 1000))" -pkt_size 1316 "${ffmpeg_streamid[@]}" "${progress[@]}" \
+      -f mpegts "$target" |
       while IFS='=' read -r key value; do
         # How much went out, for metrics.py. Read while it is empty, it would look like a new start.
         [ "$key" = total_size ] && echo "$value" > /run/forwarder/sent.new &&
