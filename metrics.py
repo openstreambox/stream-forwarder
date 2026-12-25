@@ -194,6 +194,7 @@ class Stream:
         answer = links()
         self.observed = {}
         self.labels = {}
+        skipped = {line.split()[0] for line in read("skipped").splitlines() if line.split()}
         for address, name, line_id, label in self.lines():
             if label:
                 self.labels[line_id] = label
@@ -209,6 +210,9 @@ class Stream:
             required = ("up", "stall_gated", "bitrate_bytes_per_second", "srtla_ack_entries_total")
             if all(key in link for key in required):
                 self.observed[line_id] = Line(up, int(bits), int(link["srtla_ack_entries_total"]))
+            elif address in skipped:
+                # srtla_send never says anything about it, but it surely carries nothing.
+                self.observed[line_id] = Line(False, 0, 0)
             else:
                 self.observed[line_id] = None
             samples += [("line_up", int(up), name), ("line_bits_per_second", bits, name)]
