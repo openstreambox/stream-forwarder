@@ -257,7 +257,8 @@ class CommandLineTest(unittest.TestCase):
 
     def test_source_timeout(self):
         command = (
-            "-nostdin -hide_banner -loglevel error -rw_timeout {} -analyzeduration 5000000 -i @@SECRET_SOURCE_URL@@"
+            "-nostdin -hide_banner -loglevel error -rw_timeout {} -analyzeduration 5000000"
+            " -f live_flv -dts_delta_threshold 108000 -i @@SECRET_SOURCE_URL@@"
             " -map 0:v:0 -map 0:a? -c copy -muxdelay 0 -muxpreload 0 -flush_packets 1 -latency 2000000 -pkt_size 1316{}"
             " -f mpegts srt://target"
         )
