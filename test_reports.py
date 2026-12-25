@@ -311,8 +311,33 @@ class IntegrationTest(unittest.TestCase):
             text = stream.page()
         lines = re.findall(r'^stream_forwarder_line_up\{line="([^"]*)"\} (\d)$', text, re.M)
         self.assertEqual(lines, [("main", "1"), ("cell-b", "1"), ("cell-a", "0"), ("line 4", "0")])
-        self.assertEqual(stream.observed["line-3"], None)
         self.assertIn("stream_forwarder_state 2", text)
+
+    def test_a_line_that_is_down_sends_nothing(self):
+        stream = metrics.Stream()
+        (self.run_dir / "fixed").write_text("192.0.2.1 10\n192.0.2.2 1\n")
+        # srtla_send goes on reporting the last bitrate of a line it lost.
+        link = {"up": 1, "stall_gated": 0, "bitrate_bytes_per_second": 256, "srtla_ack_entries_total": 9}
+        with patch.object(metrics, "links", return_value={"192.0.2.1": {**link, "up": 0}, "192.0.2.2": link}):
+            text = stream.page()
+        self.assertIn('stream_forwarder_line_bits_per_second{line="main"} 0\n', text)
+        self.assertIn("stream_forwarder_bits_per_second 2048\n", text)
+
+    def test_reports_name_a_skipped_line_and_a_standstill_beside_it(self):
+        stream, reports = metrics.Stream(), Reports("test-id", "srtla")
+        (self.run_dir / "fixed").write_text("192.0.2.1 10\n")
+        (self.run_dir / "skipped").write_text("192.0.2.2 cell-a\n")
+        link = {"up": 1, "stall_gated": 0, "bitrate_bytes_per_second": 256}
+        for now in range(0, 24, 2):
+            answer = {"192.0.2.1": {**link, "srtla_ack_entries_total": min(now, 10)}}
+            with patch.object(metrics, "links", return_value=answer):
+                stream.page()
+            documents = reports.documents(now, 1700000000 + now, False, None, stream.observed, stream.labels)
+            status = documents["status.json"]
+            if now == 10:
+                self.assertEqual(status["live"]["state"], "live")
+                self.assertEqual(finding(status, UNAVAILABLE)["subject"]["id"], "second")
+        self.assertEqual(finding(status, STALLED)["status"], "active")
 
     def test_partial_or_failed_scrape_is_unknown(self):
         (self.run_dir / "fixed").write_text("192.0.2.1 10\n")

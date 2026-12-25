@@ -194,11 +194,13 @@ class Stream:
         answer = links()
         self.observed = {}
         self.labels = {}
+        skipped = {line.split()[0] for line in read("skipped").splitlines() if line.split()}
         for address, name, line_id, label in self.lines():
             if label:
                 self.labels[line_id] = label
             link = answer.get(address, {})
-            bits = 8 * link.get("bitrate_bytes_per_second", 0)
+            # srtla_send keeps the last bitrate of a line it lost.
+            bits = 8 * link.get("bitrate_bytes_per_second", 0) if link.get("up") else 0
             bitrate += bits
             self.totals.add(address, link)
             # A silent line is gated after about a second, but only counts as down after 15.
@@ -208,6 +210,9 @@ class Stream:
             required = ("up", "stall_gated", "bitrate_bytes_per_second", "srtla_ack_entries_total")
             if all(key in link for key in required):
                 self.observed[line_id] = Line(up, int(bits), int(link["srtla_ack_entries_total"]))
+            elif address in skipped:
+                # srtla_send never says anything about it, but it surely carries nothing.
+                self.observed[line_id] = Line(False, 0, 0)
             else:
                 self.observed[line_id] = None
             samples += [("line_up", int(up), name), ("line_bits_per_second", bits, name)]
