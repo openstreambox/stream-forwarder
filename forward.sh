@@ -342,6 +342,53 @@ announce() {
   ip route del "$LAN_GATEWAY" dev eth0
 } 2> /dev/null
 
+# One line per uplink: address and weight. srtla_send skips a line with more, so the names go to a file of their own, for
+# metrics.py. srtla_send reads its list last, and only a whole one. A further line that stood in as the main line comes
+# last once the main line has an address of its own.
+write_lines() {
+  local i list="$main 10" given=("" "${line_names[@]}")
+  for i in "${!lines[@]}"; do list+=$'\n'"${lines[i]} ${line_weights[i]}"; done
+  if [ -n "$main_entry" ] && [ "$main_entry" != "$main" ]; then
+    list+=$'\n'"$main_entry $main_weight" given+=("$main_name")
+  fi
+  printf '%s\n' "${given[@]}" > /run/forwarder/names.new &&
+    printf '%s\n' "$list" > /run/forwarder/fixed.new &&
+    printf '%s\n' "$list" > /run/forwarder/uplinks.new &&
+    mv /run/forwarder/names.new /run/forwarder/names &&
+    mv /run/forwarder/fixed.new /run/forwarder/fixed &&
+    mv /run/forwarder/uplinks.new /run/forwarder/uplinks
+}
+
+# srtla_send keeps the addresses it started with, and leaves out one that isn't there yet. After a power cut DHCP can be
+# slower than this container, and it can give the main line another address at any time. So see where the route goes and
+# let srtla_send look again while a line is down.
+follow_lines() {
+  local now held before=$main
+  now=$(ip -4 route get "$ip" 2> /dev/null | grep -oP ' src \K\S+')
+  # While the main line is down, the route can lead over a further line. And taking away an address that may still work
+  # would cut the stream. So it has to be gone from this host, unless it stays as a further line. That goes for the way
+  # back to an earlier address too: line_up 0 can be a missing answer, so it doesn't show that an address is dead.
+  if [ -n "$now" ] && [ "$now" != "$main" ] && [[ " ${lines[*]} $main_entry " != *" $now "* ]] &&
+    held=$(ip -4 -o addr show) &&
+    { [ "$main" = "$main_entry" ] || [[ $held != *" inet $main"[/\ ]* ]]; }; then
+    main=$now
+  fi
+  if [ "$main" != "$before" ] || [ -n "$unwritten" ]; then
+    unwritten=1
+    # srtla_send still has the address before. The next look starts from there again.
+    if ! write_lines; then
+      main=$before
+      return
+    fi
+    unwritten=
+    [ "$main" != "$before" ] || return
+    say "the main line has the address $main now"
+  elif ! grep -q '^stream_forwarder_line_up.* 0$' /run/forwarder/metrics; then
+    return
+  fi
+  pkill -HUP -x srtla_send
+}
+
 case $MODE in
 off)
   say "switched off"
@@ -366,7 +413,7 @@ srtla | adapt)
   done
   # Each address once, written the way ip writes it (192.0.2.07 is 192.0.2.7), and not the main line again.
   wrong_lines > /dev/null
-  lines=() line_names=() line_weights=() skipped=()
+  lines=() line_names=() line_weights=() skipped=() main_entry='' unwritten=''
   for i in "${!additional[@]}"; do
     IFS=. read -r b1 b2 b3 b4 <<< "${additional[i]}"
     a=$((10#$b1)).$((10#$b2)).$((10#$b3)).$((10#$b4))
@@ -374,6 +421,7 @@ srtla | adapt)
     shown=${shown:-$a in $addresses_field}
     if [ "$a" = "$main" ]; then
       say "$shown has the address of the main line, going on without it there"
+      [ -n "$main_entry" ] || main_entry=$a main_name=${names[i]} main_weight=${weights[i]}
     elif [[ " ${lines[*]} " == *" $a "* ]]; then
       say "$shown is listed twice, going on with its first entry"
     else
@@ -401,14 +449,6 @@ srtla | adapt)
     done
     lines=("${free[@]}") line_names=("${free_names[@]}") line_weights=("${free_weights[@]}")
   fi
-  # One line per uplink: address and weight. srtla_send skips a line with more, so the names go to a file of their own,
-  # for metrics.py. With the usual weights the further lines hardly carry anything until the main line has trouble.
-  {
-    echo "$main 10"
-    for i in "${!lines[@]}"; do echo "${lines[i]} ${line_weights[i]}"; done
-  } > /run/forwarder/uplinks.new
-  printf '%s\n' "" "${line_names[@]}" > /run/forwarder/names.new
-  mv /run/forwarder/names.new /run/forwarder/names
   # Lines that were left out still count as down, or monitoring would not miss them
   printf '%s\n' "${skipped[@]}" > /run/forwarder/skipped.new
   mv /run/forwarder/skipped.new /run/forwarder/skipped
@@ -423,9 +463,8 @@ srtla | adapt)
     shown+=", $name ${lines[i]} weight ${line_weights[i]}"
   done
   say "lines: $shown"
-  cp /run/forwarder/uplinks.new /run/forwarder/fixed.new
-  mv /run/forwarder/fixed.new /run/forwarder/fixed
-  mv /run/forwarder/uplinks.new /run/forwarder/uplinks
+  # With the usual weights the further lines hardly carry anything until the main line has trouble.
+  until write_lines; do sleep 1; done
   if [ "$MOBLINK" = on ]; then
     while :; do
       moblink.sh "$ip" "$port"
@@ -442,6 +481,10 @@ srtla | adapt)
     say "srtla_send ended ($?), starting it again"
     sleep 1
   done &
+  # With Moblink the addresses are those Docker and this script gave to the container, and they stay.
+  if [ "$MOBLINK" != on ]; then
+    while sleep 10; do follow_lines; done &
+  fi
   # The receiver can move to another address. If it answers on no line and the name no longer leads to the address in
   # use, end the container. Docker starts it again, and all lines and relays go to the new address. Look twice, or a cut
   # of a few seconds would be enough.

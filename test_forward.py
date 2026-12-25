@@ -274,6 +274,124 @@ class CommandLineTest(unittest.TestCase):
                 self.assertEqual(self.ffmpeg_arguments(full=True, **settings), command.format(timeout, options).split())
 
 
+class FollowLinesTest(unittest.TestCase):
+    """The main line follows the route of the host, but never at the cost of a line that works."""
+
+    def follow(self, main, listed, route, up, held=(), failing=(), then=()):
+        """The address list after the start and some looks, and the main address each time srtla_send was told.
+
+        up: 0 or 1 for each line in the metrics. held: what the host has. failing: for each look but the last, the file
+        that can't be put in place then. At the start the first try to put the names in place fails every time.
+        then: route, up, held and failing file of further looks, which come instead of the last one.
+        """
+        script = (HERE / "forward.sh").read_text(encoding="utf-8")
+        [choose] = re.findall(r"^  lines=\(\) .*?^  done$", script, re.MULTILINE | re.DOTALL)
+        [first] = re.findall(r"^  until write_lines.*$", script, re.MULTILINE)
+        functions = re.findall(r"^(?:write|follow)_lines\(\) \{\n.*?^\}", script, re.MULTILINE | re.DOTALL)
+        self.assertEqual(len(functions), 2)
+        with tempfile.TemporaryDirectory() as folder:
+            run_dir = Path(folder)
+            looks = []
+            for path, states, there, file in [
+                *((route, up, held, file) for file in (failing if then else (*failing, "none"))),
+                *then,
+            ]:
+                text = "".join(
+                    f'stream_forwarder_line_up{{line="{name}"}} {state}\n'
+                    for name, state in zip(["main", "cell-a", "cell-b"], states, strict=False)
+                )
+                forms = [a if " " in a else f"{a}/24 brd 192.0.2.255" for a in there]
+                addresses = "".join(f"2: eth0    inet {form}\n" for form in forms)
+                looks.append(f"mock_route='{path}' mock_addresses='{addresses}' broken={file}")
+                looks.append(f"printf %s '{text}' > /run/forwarder/metrics; follow_lines")
+            lines = [
+                "say() { :; }",
+                """ip() {
+                  if [ "$2" = route ]; then
+                    [ -z "$mock_route" ] || echo "192.0.2.100 via 192.0.2.254 dev eth0 src $mock_route uid 0"
+                  else
+                    [ -n "$mock_addresses" ] && printf %s "$mock_addresses"
+                  fi
+                }""",
+                'mv() { [ "${2##*/}" != "$broken" ] && command mv "$@"; }',
+                f"pkill() {{ echo \"$* $(head -n 1 '{folder}/uplinks')\" >> '{folder}/told'; }}",
+                f"ip=192.0.2.100 main={main} addresses_field={FIELD} broken=",
+                f"additional=({' '.join(listed)}) names=(cell-a cell-b cell-c) weights=(3 1 2)",
+                *[choose, *functions, "sleep() { broken=; }", "broken=names", first],
+                *looks,
+            ]
+            command = [BASH, "-uc", "\n".join(lines).replace("/run/forwarder", folder)]
+            subprocess.run(command, check=False, capture_output=True, timeout=10)  # noqa: S603
+            uplinks = (run_dir / "uplinks").read_text(encoding="utf-8")
+            self.assertEqual((run_dir / "fixed").read_text(encoding="utf-8"), uplinks)
+            told = (run_dir / "told").read_text(encoding="utf-8") if (run_dir / "told").exists() else ""
+            heard = re.findall(r"^-HUP -x srtla_send (\S+) 10$", told, re.MULTILINE)
+            self.assertEqual(len(heard), told.count("\n"))
+            given = (run_dir / "names").read_text(encoding="utf-8").split("\n")
+            return [f"{u} {n}".strip() for u, n in zip(uplinks.splitlines(), given, strict=False)], heard
+
+    def test_main_line(self):
+        a, b, main, new = "192.0.2.10", "192.0.2.11", "192.0.2.1", "192.0.2.2"
+        same = ["192.0.2.1 10", "192.0.2.10 3 cell-a"]
+        moved = ["192.0.2.2 10", "192.0.2.10 3 cell-a"]
+        late = ["192.0.2.1 10", "192.0.2.11 1 cell-b", "192.0.2.10 3 cell-a"]
+        for case, before, lines, told in [
+            ("nothing changed", (main, [a], main, "11", [main, a]), same, 0),
+            ("new address", (main, [a], new, "01", [new, a]), moved, 1),
+            ("new address, only line", (main, [], new, "0", [new]), ["192.0.2.2 10"], 1),
+            # A line can be shown as down for one missing answer. Changing it now could cut the stream.
+            ("other route, main line still has its address", (main, [], new, "0", [main, new]), ["192.0.2.1 10"], 1),
+            ("other route, main line works", (main, [], new, "1", [main, new]), ["192.0.2.1 10"], 0),
+            ("other route, point-to-point", (main, [], new, "0", [f"{main} peer 192.0.2.254/32"]), ["192.0.2.1 10"], 1),
+            ("like the start of another address", (main, [], new, "0", ["192.0.2.12"]), ["192.0.2.2 10"], 1),
+            ("other route, addresses unknown", (main, [], new, "0"), ["192.0.2.1 10"], 1),
+            ("route over a further line", (main, [a], a, "01", [a]), same, 1),
+            ("no route", (main, [a], "", "00", [a]), same, 1),
+            ("further line is down", (main, [a], main, "10", [main]), same, 1),
+            # The further line had its address first and stands in as the main line.
+            ("main line comes late", (a, [a, b], main, "11", [main, a, b]), late, 1),
+            ("listed twice", (a, [a, b, a], main, "11", [main, a, b]), late, 1),
+            # srtla_send isn't told before the list is there, and the next look tries again.
+            ("no names", (main, [a], new, "01", [new, a], ["names"]), moved, 1),
+            ("no list", (main, [a], new, "01", [new, a], ["uplinks", "uplinks"]), moved, 1),
+        ]:
+            with self.subTest(case=case):
+                found, heard = self.follow(*before)
+                self.assertEqual((found, len(heard)), (lines, told))
+
+    def test_main_line_comes_back(self):
+        """The address of the main line is gone for a moment, and the route takes another one of the host meanwhile.
+
+        Once that one has taken over, it stays as long as the host has it. It may be the only one that works.
+        """
+        a, main, other = "192.0.2.10", "192.0.2.1", "192.0.2.2"
+        stayed, moved = ["192.0.2.1 10", "192.0.2.10 3 cell-a"], ["192.0.2.2 10", "192.0.2.10 3 cell-a"]
+        gone, both, without = [other, a], [main, other, a], [main, a]
+        works, dead = (main, "11", both, "none"), (main, "01", both, "none")
+        missed = (main, "00", both, "none")
+        for case, first, then, lines, heard in [
+            # srtla_send never heard of the other address, and the stream is fine again.
+            ("before the list was there", "uplinks", [works], stayed, []),
+            ("before any of it was there", "names", [works], stayed, []),
+            ("the other one works", "none", [works, works], moved, [other]),
+            # srtla_send looks again while a line is down, and finds the same list.
+            ("the other one is down", "none", [dead, dead, dead], moved, [other] * 4),
+            ("missing answers", "none", [missed, works, missed, missed, works], moved, [other] * 4),
+            ("only a further line is down", "none", [(main, "10", both, "none")] * 2, moved, [other] * 3),
+            ("the other one is gone", "none", [(main, "01", without, "none"), works], stayed, [other, main]),
+            # The metrics ask for the address that wasn't put in place, and show the main line as down.
+            (
+                "the other one is gone for a moment, no list",
+                "none",
+                [(main, "01", without, "uplinks"), dead, works, works],
+                moved,
+                [other],
+            ),
+        ]:
+            with self.subTest(case=case):
+                self.assertEqual(self.follow(main, [a], other, "01", gone, [first], then), (lines, heard))
+
+
 class LogTest(unittest.TestCase):
     def test_run_log_stays_small_and_ends_with_the_last_error(self):
         script = (HERE / "forward.sh").read_text(encoding="utf-8")
