@@ -165,6 +165,16 @@ weight, nothing is sent and the log names the entry. The forwarder works over IP
 address (an A record, or an IPv4 address in the URL), and the extra lines are IPv4 addresses on the LAN.
 `SECOND_ADDRESS`, the old name for a single further line, still works while `ADDITIONAL_ADDRESSES` is empty.
 
+In `srtla` and `adapt` without Moblink, a line can get its address after the forwarder has started, and the main line can
+get another one, as with DHCP. The forwarder looks every 10 seconds and takes it up without stopping the other lines.
+
+That has one limit. If the main line's address goes away and a check finds that the route to the receiver now selects
+another address of the computer that isn't listed, the main line moves there. It then stays there, even when its first
+address comes back. With no route to the receiver, the list stays on the old address. If nothing arrives over the new
+address, restart the forwarder at a quiet moment. That brings back the first address only if the route selects it again.
+To avoid the move, list the second address in `ADDITIONAL_ADDRESSES`: it then carries a part of the stream all the time,
+and the running forwarder doesn't move the main line to it.
+
 ## When the lines are weaker than the stream
 
 In `adapt` [belacoder](https://github.com/BELABOX/belacoder) encodes the video again with x264, goes down to `MIN_KBPS`
