@@ -504,10 +504,14 @@ run() {
       belacoder /run/forwarder/pipeline 127.0.0.1 "$LOCAL_PORT" -l "$LATENCY_MS" -b /run/forwarder/bitrate \
       "${belacoder_streamid[@]}"
   else
+    # The times of the source fall back at some point, those of OBS to 0 after 24.9 days. With flv, ffmpeg would then
+    # send B-frame video without any times until it starts again. With live_flv it goes on where it was. Its threshold
+    # is the one of flv here, 30 hours, so that a pause of the sound alone doesn't move the picture.
     SECRET_PASSPHRASE=$passphrase SECRET_STREAMID=$streamid SECRET_SOURCE_URL=$SOURCE_URL \
       LD_PRELOAD=/usr/local/lib/secret-args.so \
       ffmpeg -nostdin -hide_banner -loglevel error -rw_timeout "$((SOURCE_TIMEOUT_MS * 1000))" \
-      -analyzeduration 5000000 -i @@SECRET_SOURCE_URL@@ -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 \
+      -analyzeduration 5000000 -f live_flv -dts_delta_threshold 108000 -i @@SECRET_SOURCE_URL@@ \
+      -map 0:v:0 -map '0:a?' -c copy -muxdelay 0 -muxpreload 0 \
       -flush_packets 1 -latency "$((LATENCY_MS * 1000))" -pkt_size 1316 "${ffmpeg_streamid[@]}" "${progress[@]}" \
       -f mpegts "$target" |
       while IFS='=' read -r key value; do

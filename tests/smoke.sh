@@ -9,7 +9,7 @@ image=${1:?usage: tests/smoke.sh image}
 mediamtx=bluenviron/mediamtx:1.22.1@sha256:6f34ff2cb70de9822abf090b51e9a99cebf90f763b764e2364931df9cc27219a
 name=smoke-$$
 fail() { echo "FAIL: $*" >&2 && exit 1; }
-containers=(mediamtx publisher receiver receiver-adapt srt adapt lines)
+containers=(mediamtx publisher receiver receiver-adapt srt adapt lines old-source old-receiver old)
 cleanup() {
   for c in "${containers[@]}"; do docker rm -f "$name-$c" > /dev/null 2>&1 || true; done
   docker network rm "$name" > /dev/null 2>&1 || true
@@ -116,3 +116,25 @@ received receiver-adapt || {
   fail "the stream of the adapt pipeline did not arrive"
 }
 echo "ok: adapt pipeline"
+
+# A source that runs for 24.9 days: 15 s into this stream the time in FLV falls from 2^31 ms to 0. This source is ffmpeg
+# itself, because MediaMTX would end the connection there. Every picture has to arrive with its time, before and after.
+start old-receiver --entrypoint ffprobe "$image" -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 \
+  "srt://0.0.0.0:4000?mode=listener&passphrase=$passphrase"
+start old-source --entrypoint ffmpeg "$image" -nostdin -hide_banner -loglevel error \
+  -re -f lavfi -i testsrc2=size=640x360:rate=30 -re -f lavfi -i sine=frequency=440:sample_rate=48000 \
+  -c:v libx264 -preset superfast -bf 2 -g 60 -c:a aac -output_ts_offset 2147468 \
+  -f flv -listen 1 rtmp://0.0.0.0:1935/ci
+sleep 2
+start old "${hardened[@]}" "${settings[@]}" -e MODE=srt -e SOURCE_URL=rtmp://old-source:1935/ci \
+  -e "SRT_URL=srt://old-receiver:4000?passphrase=$passphrase" "$image"
+for _ in $(seq 30); do
+  sleep 2
+  times=$(docker logs "$name-old-receiver" 2>&1)
+  [ "$(wc -l <<< "$times")" -gt 900 ] && break
+done
+if [ "$(wc -l <<< "$times")" -le 900 ] || grep -q '^N/A' <<< "$times"; then
+  docker logs "$name-old"
+  fail "pictures without a time after 24.9 days: $(grep -c '^N/A' <<< "$times") of $(wc -l <<< "$times")"
+fi
+echo "ok: source of 24.9 days"
