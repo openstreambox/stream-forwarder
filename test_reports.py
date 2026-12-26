@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -402,3 +403,323 @@ class IntegrationTest(unittest.TestCase):
         get("/sc/state", 503, token)
         get("/metrics", 200)
         get("/unknown", 404, token)
+
+    def test_suspected_stall_prometheus_page(self):
+        (self.run_dir / "fixed").write_text("192.0.2.1 10\n")
+        recv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        recv_sock.bind(("127.0.0.1", 0))
+        recv_sock.setblocking(False)
+        send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(recv_sock.close)
+        self.addCleanup(send_sock.close)
+        addr = recv_sock.getsockname()
+
+        stream = metrics.Stream()
+        stream.progress_sock = recv_sock
+        link = {"up": 1, "stall_gated": 0, "bitrate_bytes_per_second": 256}
+        now, wall = 100.0, 1700000100.0
+
+        def scrape(acks, queued, sent=None, *, end=False, step=2.0, slow_http=0.0):
+            nonlocal now, wall
+            now += step
+            wall += step
+            if sent is not None or end:
+                body = (f"total_size={sent}\n" if sent is not None else "") + ("progress=end\n" if end else "")
+                send_sock.sendto(body.encode(), addr)
+            ans = {"192.0.2.1": {**link, "srtla_ack_entries_total": acks, "data_packets_queued_total": queued}}
+            times = iter([now, now + slow_http])
+            with (
+                patch.object(metrics, "links", return_value=ans),
+                patch.object(metrics.time, "monotonic", side_effect=lambda: next(times, now + slow_http)),
+                patch.object(metrics.time, "time", return_value=wall),
+            ):
+                return stream.page()
+
+        self.assertIn("stream_forwarder_suspected_stall -1\n", scrape(10, 10, 1000))
+        healthy = scrape(20, 20, 2000)
+        self.assertIn("stream_forwarder_suspected_stall 0\n", healthy)
+        self.assertIn("stream_forwarder_state 2\n", healthy)
+        self.assertNotIn("suspected_stall_since_timestamp_seconds", healthy)
+
+        stall_wall = int(wall + 2)
+        for i in range(10):
+            text = scrape(20, 20, 3000 + i * 1000)
+            self.assertIn("stream_forwarder_suspected_stall 0\n", text)
+        stalled = scrape(20, 20, 14000)
+        self.assertIn("stream_forwarder_suspected_stall 1\n", stalled)
+        self.assertIn(f"stream_forwarder_suspected_stall_since_timestamp_seconds {stall_wall}\n", stalled)
+        self.assertIn("stream_forwarder_state 1\n", stalled)
+        self.assertIn('stream_forwarder_line_up{line="main"} 1\n', stalled)
+
+        # A slow HTTP scrape (> STALL_GAP) forces unknown instead of trusting stale data.
+        self.assertIn("stream_forwarder_suspected_stall -1\n", scrape(20, 20, 15000, slow_http=6.0))
+        # Re-establish healthy delivery and recover cleanly.
+        self.assertIn("stream_forwarder_suspected_stall -1\n", scrape(20, 20, 16000))
+        recovered = scrape(30, 30, 17000)
+        self.assertIn("stream_forwarder_suspected_stall 0\n", recovered)
+        self.assertNotIn("suspected_stall_since_timestamp_seconds", recovered)
+        # Clean ffmpeg exit (progress=end) resets to unknown.
+        self.assertIn("stream_forwarder_suspected_stall -1\n", scrape(30, 30, 17000, end=True))
+
+    def test_progress_socket_is_local_and_only_in_srtla(self):
+        send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(send_sock.close)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            free_port = probe.getsockname()[1]
+        with patch.object(metrics, "METRICS_PORT", free_port):
+            psock = metrics.open_progress_socket()
+            self.assertIsNotNone(psock)
+            if psock is None:
+                return
+            self.addCleanup(psock.close)
+            self.assertEqual(psock.gettimeout(), 0.0)
+            self.assertEqual(metrics.drain_progress(psock), (None, False))
+            send_sock.sendto(b"total_size=42\n", ("127.0.0.1", free_port))
+            self.assertEqual(metrics.drain_progress(psock), (42, False))
+        # Only MODE=srtla emits suspected_stall or binds the progress socket.
+        for mode in ("srt", "adapt", "off"):
+            with patch.object(metrics, "MODE", mode), patch.object(metrics, "links", return_value={}):
+                self.assertIsNone(metrics.open_progress_socket())
+                self.assertNotIn("suspected_stall", metrics.Stream().page())
+
+
+class StallTrackerTest(unittest.TestCase):
+    @staticmethod
+    def line(acks, queued, *, up=1, gated=0):
+        return {
+            "up": up,
+            "stall_gated": gated,
+            "srtla_ack_entries_total": acks,
+            "data_packets_queued_total": queued,
+        }
+
+    def arm(self, tracker, *, start=0.0):
+        self.assertEqual(
+            tracker.step(start, 1700000000 + start, {"a": self.line(10, 10)}, 1000),
+            (metrics.STALL_UNKNOWN, None),
+        )
+        self.assertEqual(
+            tracker.step(start + 2, 1700000002 + start, {"a": self.line(20, 20)}, 2000),
+            (metrics.STALL_OK, None),
+        )
+
+    def test_healthy_stream_reports_ok(self):
+        tracker = metrics.StallTracker()
+        self.arm(tracker)
+        for i in range(1, 20):
+            t = 2 + 2 * i
+            res = tracker.step(t, 1700000000 + t, {"a": self.line(20 + 10 * i, 20 + 10 * i)}, 2000 + 1000 * i)
+            self.assertEqual(res, (metrics.STALL_OK, None))
+
+    def test_slow_stream_batched_acks_never_stalls(self):
+        # Measured 1-frame-per-3s cadence: sent and queued grow every 3 s, ACKs jump by 10 every 30 s.
+        tracker = metrics.StallTracker()
+        acks = queued = sent = 0
+        self.assertEqual(tracker.step(0, 1700000000, {"a": self.line(0, 0)}, 0), (metrics.STALL_UNKNOWN, None))
+        for t in range(2, 100, 2):
+            frame = t % 6 in (2, 0)
+            if frame:
+                queued += 1
+                sent += 800
+            if t in (36, 66, 96):
+                acks += 10
+            res = tracker.step(t, 1700000000 + t, {"a": self.line(acks, queued)}, sent if frame else None)
+            self.assertEqual(res, (metrics.STALL_OK, None), f"unexpected state at t={t}")
+
+    def test_stalled_reports_suspected_with_since_and_recovers(self):
+        for recovery in ("acks", "queued"):
+            with self.subTest(recovery=recovery):
+                tracker = metrics.StallTracker()
+                self.arm(tracker)
+                # Standstill starts at t=4 (wall=1700000004).
+                for i in range(10):
+                    t = 4 + 2 * i
+                    self.assertEqual(
+                        tracker.step(t, 1700000000 + t, {"a": self.line(20, 20)}, 3000 + 1000 * i),
+                        (metrics.STALL_OK, None),
+                    )
+                # At t=24 (20 s elapsed), suspected stall becomes 1 with start timestamp.
+                self.assertEqual(
+                    tracker.step(24, 1700000024, {"a": self.line(20, 20)}, 14000),
+                    (metrics.STALL_SUSPECTED, 1700000004),
+                )
+                # Wall clock stepping backwards clamps since so it is never in the future.
+                self.assertEqual(
+                    tracker.step(26, 1600000000, {"a": self.line(20, 20)}, 15000),
+                    (metrics.STALL_SUSPECTED, 1600000000),
+                )
+                # Recovery via ACKs or queued packets clears immediately.
+                line = self.line(30, 20) if recovery == "acks" else self.line(20, 21)
+                self.assertEqual(tracker.step(28, 1600000002, {"a": line}, 16000), (metrics.STALL_OK, None))
+
+    def test_missing_incomplete_stale_and_quiet_source(self):
+        # Missing HTTP scrape clears delivery proof (restarted exporter at 0,0 must stay unknown, never stalled/ok).
+        tracker = metrics.StallTracker()
+        self.arm(tracker)
+        self.assertEqual(tracker.step(4, 1700000004, {}, 3000), (metrics.STALL_UNKNOWN, None))
+        for i in range(15):
+            t = 6 + 2 * i
+            self.assertEqual(
+                tracker.step(t, 1700000000 + t, {"a": self.line(0, 0)}, 4000 + 1000 * i),
+                (metrics.STALL_UNKNOWN, None),
+            )
+
+        # Missing any required field on a line is unknown and clears delivery proof.
+        for field in metrics.STALL_FIELDS:
+            with self.subTest(missing=field):
+                tr = metrics.StallTracker()
+                self.arm(tr)
+                partial = dict(self.line(20, 20))
+                del partial[field]
+                self.assertEqual(tr.step(4, 1700000004, {"a": partial}, 3000), (metrics.STALL_UNKNOWN, None))
+                self.assertEqual(tr.step(6, 1700000006, {"a": self.line(0, 0)}, 4000), (metrics.STALL_UNKNOWN, None))
+                for i in range(12):
+                    t = 8 + 2 * i
+                    self.assertEqual(
+                        tr.step(t, 1700000000 + t, {"a": self.line(0, 0)}, 5000 + 1000 * i),
+                        (metrics.STALL_UNKNOWN, None),
+                    )
+
+        # Missing local progress (None > STALL_INPUT_WINDOW) is unknown, never ok or stalled.
+        tr = metrics.StallTracker()
+        self.arm(tr)
+        for t in (4, 6):
+            self.assertEqual(tr.step(t, 1700000000 + t, {"a": self.line(20, 20)}, None), (metrics.STALL_OK, None))
+        for t in (8, 10, 12):
+            self.assertEqual(tr.step(t, 1700000000 + t, {"a": self.line(20, 20)}, None), (metrics.STALL_UNKNOWN, None))
+
+        # Quiet source (sent arrives unchanged) or no ungated up line is ok (not a silent stall).
+        tr = metrics.StallTracker()
+        self.arm(tr)
+        for i in range(15):
+            t = 4 + 2 * i
+            self.assertEqual(tr.step(t, 1700000000 + t, {"a": self.line(20, 20)}, 2000), (metrics.STALL_OK, None))
+        for flags in ({"up": 0, "gated": 0}, {"up": 1, "gated": 1}):
+            tr = metrics.StallTracker()
+            self.arm(tr)
+            for i in range(15):
+                t = 4 + 2 * i
+                self.assertEqual(
+                    tr.step(t, 1700000000 + t, {"a": self.line(20, 20, **flags)}, 3000 + 1000 * i),
+                    (metrics.STALL_OK, None),
+                )
+
+    def test_counter_drop_and_line_change_restart_window(self):
+        # Drop in acks, queued or sent after 18 s of standstill clears proof and restarts window.
+        for kind in ("acks", "queued", "sent"):
+            with self.subTest(drop=kind):
+                tr = metrics.StallTracker()
+                self.arm(tr)
+                for i in range(10):
+                    t = 4 + 2 * i
+                    self.assertEqual(
+                        tr.step(t, 1700000000 + t, {"a": self.line(20, 20)}, 3000 + 1000 * i),
+                        (metrics.STALL_OK, None),
+                    )
+                if kind == "acks":
+                    ans, sent = {"a": self.line(5, 20)}, 14000
+                elif kind == "queued":
+                    ans, sent = {"a": self.line(20, 5)}, 14000
+                else:
+                    ans, sent = {"a": self.line(20, 20)}, 500
+                self.assertEqual(tr.step(24, 1700000024, ans, sent), (metrics.STALL_UNKNOWN, None))
+                # Without new delivery, stays unknown even after > 20 s flat.
+                for i in range(1, 13):
+                    t = 24 + 2 * i
+                    self.assertEqual(
+                        tr.step(t, 1700000000 + t, ans, sent + 1000 * i),
+                        (metrics.STALL_UNKNOWN, None),
+                    )
+                # Fresh ACK re-arms, and then a full new 20 s window is required.
+                rearmed = {
+                    "a": self.line(
+                        ans["a"]["srtla_ack_entries_total"] + 10,
+                        ans["a"]["data_packets_queued_total"] + 10,
+                    )
+                }
+                self.assertEqual(tr.step(50, 1700000050, rearmed, sent + 14000), (metrics.STALL_OK, None))
+                for i in range(10):
+                    t = 52 + 2 * i
+                    self.assertEqual(
+                        tr.step(t, 1700000000 + t, rearmed, sent + 15000 + 1000 * i),
+                        (metrics.STALL_OK, None),
+                    )
+                self.assertEqual(
+                    tr.step(72, 1700000072, rearmed, sent + 26000),
+                    (metrics.STALL_SUSPECTED, 1700000052),
+                )
+
+        # Losing the delivering line while keeping an idle line clears proof (stays unknown).
+        tr = metrics.StallTracker()
+        self.assertEqual(
+            tr.step(0, 1700000000, {"a": self.line(10, 10), "b": self.line(0, 0)}, 1000),
+            (metrics.STALL_UNKNOWN, None),
+        )
+        self.assertEqual(
+            tr.step(2, 1700000002, {"a": self.line(20, 20), "b": self.line(0, 0)}, 2000),
+            (metrics.STALL_OK, None),
+        )
+        self.assertEqual(tr.step(4, 1700000004, {"b": self.line(0, 0)}, 3000), (metrics.STALL_UNKNOWN, None))
+        for i in range(1, 14):
+            t = 4 + 2 * i
+            self.assertEqual(
+                tr.step(t, 1700000000 + t, {"b": self.line(0, 0)}, 3000 + 1000 * i),
+                (metrics.STALL_UNKNOWN, None),
+            )
+
+    def test_sampling_gap_restarts_window(self):
+        tr = metrics.StallTracker()
+        self.arm(tr)
+        for i in range(10):
+            t = 4 + 2 * i
+            self.assertEqual(
+                tr.step(t, 1700000000 + t, {"a": self.line(20, 20)}, 3000 + 1000 * i),
+                (metrics.STALL_OK, None),
+            )
+        # Gap of 6 s (> STALL_GAP=5 s) resets window and clears delivery proof.
+        self.assertEqual(tr.step(28, 1700000028, {"a": self.line(20, 20)}, 14000), (metrics.STALL_UNKNOWN, None))
+        self.assertEqual(tr.step(30, 1700000030, {"a": self.line(20, 20)}, 15000), (metrics.STALL_UNKNOWN, None))
+        # Re-delivering re-arms and needs a fresh 20 s window.
+        self.assertEqual(tr.step(32, 1700000032, {"a": self.line(30, 30)}, 16000), (metrics.STALL_OK, None))
+        for i in range(10):
+            t = 34 + 2 * i
+            self.assertEqual(
+                tr.step(t, 1700000000 + t, {"a": self.line(30, 30)}, 17000 + 1000 * i),
+                (metrics.STALL_OK, None),
+            )
+        self.assertEqual(
+            tr.step(54, 1700000054, {"a": self.line(30, 30)}, 28000),
+            (metrics.STALL_SUSPECTED, 1700000034),
+        )
+
+    def test_one_of_several_lines_alive_never_stalls(self):
+        tr = metrics.StallTracker()
+        self.assertEqual(
+            tr.step(0, 1700000000, {"a": self.line(10, 10), "b": self.line(10, 10)}, 1000),
+            (metrics.STALL_UNKNOWN, None),
+        )
+        self.assertEqual(
+            tr.step(2, 1700000002, {"a": self.line(20, 20), "b": self.line(20, 20)}, 2000),
+            (metrics.STALL_OK, None),
+        )
+        # Line a freezes while line b advances (alternating acks and queued).
+        b_acks = b_queued = 20
+        for i in range(1, 18):
+            t = 2 + 2 * i
+            if i % 2:
+                b_queued += 5
+            else:
+                b_acks += 10
+            ans = {"a": self.line(20, 20), "b": self.line(b_acks, b_queued)}
+            self.assertEqual(tr.step(t, 1700000000 + t, ans, 2000 + 1000 * i), (metrics.STALL_OK, None))
+        # Once both lines freeze while at least one is up, suspected stall fires after 20 s.
+        frozen = {"a": self.line(20, 20, up=0), "b": self.line(b_acks, b_queued, up=1)}
+        start = 38
+        for i in range(10):
+            t = start + 2 * i
+            self.assertEqual(tr.step(t, 1700000000 + t, frozen, 20000 + 1000 * i), (metrics.STALL_OK, None))
+        self.assertEqual(
+            tr.step(start + 20, 1700000000 + start + 20, frozen, 31000),
+            (metrics.STALL_SUSPECTED, 1700000000 + start),
+        )

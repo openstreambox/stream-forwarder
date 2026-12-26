@@ -83,6 +83,16 @@ stall of 2 s can already end the session.
 
 If the receiver stops answering and its name leads to a new address, the stream starts again there by itself.
 
+In `srtla`, `stream_forwarder_suspected_stall` reports whether media still enters `ffmpeg` while at least one line is up
+and neither queued packets nor receiver acknowledgements advance on any line for 20 seconds: `0` means no stall, `1`
+means a suspected stall (with `stream_forwarder_suspected_stall_since_timestamp_seconds` giving when it began), and `-1`
+means unknown because data is missing, old, incomplete or interrupted. After such a gap or a restart of the metrics it
+stays `-1` until something is delivered again, so a stall that is still going on then no longer shows as `1`. The
+forwarder only reports this; it never stops, signals or restarts the stream. To recover a stuck session by hand, restart
+only the sending `ffmpeg` process (for example `docker compose exec -T forwarder pkill -x ffmpeg`), so `srtla_send`
+stays up and `forward.sh` starts a fresh sender. In `srt`, `ffmpeg` only counts local output bytes, so
+`stream_forwarder_state` can stay `2` (`sending`) while the receiver has stopped reading.
+
 ## IRL Commons reports
 
 Set `STREAM_STATUS_ID` in `.env` to the output of `openssl rand -hex 16` once per forwarder. Keep it across restarts.
