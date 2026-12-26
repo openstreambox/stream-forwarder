@@ -274,6 +274,13 @@ class CommandLineTest(unittest.TestCase):
                 options = " -srt_streamid @@SECRET_STREAMID@@ -progress pipe:1 -stats_period 0.5"
                 self.assertEqual(self.ffmpeg_arguments(full=True, **settings), command.format(timeout, options).split())
 
+    def test_srtla_uses_udp_progress_on_metrics_port(self):
+        script = (HERE / "forward.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            '[ "$MODE" = srtla ] && progress=(-progress "udp://127.0.0.1:$METRICS_PORT" -stats_period 0.5)',
+            script,
+        )
+
 
 class FollowLinesTest(unittest.TestCase):
     """The main line follows the route of the host, but never at the cost of a line that works."""

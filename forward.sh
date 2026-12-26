@@ -403,6 +403,8 @@ srt)
 srtla | adapt)
   # ffmpeg or belacoder sends to srtla_send on this host, srtla_send splits the stream over the lines.
   target="srt://127.0.0.1:$LOCAL_PORT$options"
+  # Local progress for suspected-stall reporting only; UDP drops updates instead of blocking ffmpeg.
+  [ "$MODE" = srtla ] && progress=(-progress "udp://127.0.0.1:$METRICS_PORT" -stats_period 0.5)
   # Every line has to send to the same address, so look a name up once. Moblink only takes an IPv4 address.
   last=
   until ip=$(getent ahostsv4 "$host" | awk '{ print $1; exit }') && [ -n "$ip" ] &&

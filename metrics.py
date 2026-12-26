@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import socket
 import socketserver
 import sys
 import threading
@@ -37,11 +38,19 @@ def port(name, default):
 METRICS_PORT = port("METRICS_PORT", "9099")
 SRTLA_PORT = port("LOCAL_PORT", "6000")
 OFF, NOT_SENDING, SENDING, WRONG_SETTING = range(4)
+STALL_UNKNOWN, STALL_OK, STALL_SUSPECTED = -1, 0, 1
+STALL_SECONDS, STALL_GAP, STALL_INPUT_WINDOW = 20, 5.0, 5.0
+STALL_FIELDS = ("up", "stall_gated", "srtla_ack_entries_total", "data_packets_queued_total")
 
 HELP = {
     "mode": "Mode of this stream",
-    "state": "0 off, 1 not sending, 2 sending, 3 wrong setting",
+    "state": (
+        "0 off, 1 not sending, 2 sending "
+        "(in srt, local ffmpeg output only; may stay 2 if a receiver stops reading), 3 wrong setting"
+    ),
     "state_since_timestamp_seconds": "Unix time of the last change of state",
+    "suspected_stall": "-1 unknown, 0 no, 1 suspected stall (srtla only; reports only, does not restart)",
+    "suspected_stall_since_timestamp_seconds": "Unix time when the suspected stall started",
     "bits_per_second": "What is sent, over all lines",
     "encoder_bits_per_second": "Video bitrate that adapt asks its encoder for",
     "packets_total": "Packets sent, over all lines",
@@ -115,6 +124,116 @@ class Totals:
                 self.last[address, metric] = value
 
 
+def open_progress_socket() -> socket.socket | None:
+    if MODE != "srtla" or not METRICS_PORT:
+        return None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("127.0.0.1", METRICS_PORT))
+        sock.setblocking(False)
+        return sock
+    except OSError:
+        sock.close()
+        return None
+
+
+def drain_progress(sock: socket.socket) -> tuple[int | None, bool]:
+    """Read queued non-blocking UDP progress datagrams; return (latest total_size, saw_end)."""
+    latest, ended = None, False
+    while True:
+        try:
+            packet = sock.recv(65536).decode("utf-8", errors="replace")
+        except OSError:
+            return latest, ended
+        for key, value in re.findall(r"^(total_size|progress)=(\S+)$", packet, re.M):
+            if key == "total_size" and value.isdigit():
+                latest = int(value)
+            elif key == "progress" and value == "end":
+                ended = True
+
+
+class StallTracker:
+    """Reports a suspected srtla stall from complete, continuous srtla_send and local progress data."""
+
+    def __init__(self):
+        self.last_sample: float | None = None
+        self.prev_lines: dict[str, tuple[int, int]] | None = None
+        self.prev_sent: int | None = None
+        self.sent_at: float | None = None
+        self.stall_since: float | None = None
+        self.stall_wall: int | None = None
+        self.session_acked = False
+        self.queued_grew = self.sent_grew = float("-inf")
+
+    def _reset(self, *, lines: bool = False, sent: bool = False) -> None:
+        self.session_acked, self.queued_grew = False, float("-inf")
+        self.stall_since = self.stall_wall = None
+        if lines:
+            self.prev_lines = None
+        if sent:
+            self.prev_sent = self.sent_at = None
+            self.sent_grew = float("-inf")
+
+    def _track_sent(self, now: float, sent: int | None, ended: bool) -> bool:
+        if ended or (sent is None and (self.sent_at is None or now - self.sent_at > STALL_INPUT_WINDOW)):
+            self._reset(sent=True)
+            return False
+        if sent is None:
+            return self.prev_sent is not None
+        if self.prev_sent is None or sent < self.prev_sent:
+            if self.prev_sent is not None:
+                self._reset()
+            else:
+                self.stall_since = self.stall_wall = None
+            self.prev_sent, self.sent_at, self.sent_grew = sent, now, float("-inf")
+            return False
+        if sent > self.prev_sent:
+            self.sent_grew = now
+        self.prev_sent, self.sent_at = sent, now
+        return True
+
+    def _compare_lines(self, answer: dict[str, dict[str, float]]) -> tuple[bool, bool] | None:
+        if not answer or not all(all(f in link for f in STALL_FIELDS) for link in answer.values()):
+            self._reset(lines=True)
+            return None
+        cur = {ip: (int(d["srtla_ack_entries_total"]), int(d["data_packets_queued_total"])) for ip, d in answer.items()}
+        prev, self.prev_lines = self.prev_lines, cur
+        if prev is None or set(cur) != set(prev) or any(a < prev[i][0] or q < prev[i][1] for i, (a, q) in cur.items()):
+            self._reset()
+            return None
+        return (
+            any(a > prev[i][0] for i, (a, _) in cur.items()),
+            any(q > prev[i][1] for i, (_, q) in cur.items()),
+        )
+
+    def step(
+        self, now: float, wall: float, answer: dict[str, dict[str, float]], sent: int | None, ended: bool = False
+    ) -> tuple[int, int | None]:
+        if self.last_sample is not None and (now < self.last_sample or now - self.last_sample > STALL_GAP):
+            self._reset(lines=True, sent=True)
+        self.last_sample = now
+        sent_ok, deltas = self._track_sent(now, sent, ended), self._compare_lines(answer)
+        if deltas is None or not sent_ok:
+            return STALL_UNKNOWN, None
+        acks_grew, queued_grew = deltas
+        if acks_grew or queued_grew:
+            self.session_acked = self.session_acked or acks_grew
+            self.queued_grew = now if queued_grew else self.queued_grew
+            self.stall_since = self.stall_wall = None
+            return STALL_OK, None
+        any_up = any(bool(d["up"]) and not d["stall_gated"] for d in answer.values())
+        if not any_up or now - self.sent_grew > STALL_INPUT_WINDOW:
+            self.stall_since = self.stall_wall = None
+            return STALL_OK, None
+        if not self.session_acked:
+            self.stall_since = self.stall_wall = None
+            return (STALL_OK, None) if now - self.queued_grew <= STALL_INPUT_WINDOW else (STALL_UNKNOWN, None)
+        if self.stall_since is None:
+            self.stall_since, self.stall_wall = now, int(wall)
+        self.stall_wall = min(self.stall_wall if self.stall_wall is not None else int(wall), int(wall))
+        return (STALL_SUSPECTED, self.stall_wall) if now - self.stall_since >= STALL_SECONDS else (STALL_OK, None)
+
+
 class Stream:
     def __init__(self):
         self.state, self.since = None, 0
@@ -129,6 +248,8 @@ class Stream:
         # doesn't move another tunnel's traffic onto the departed relay's label in Grafana.
         self.relays = {}
         self.relay_number = itertools.count(1)
+        self.stall = StallTracker()
+        self.progress_sock: socket.socket | None = None
 
     def lines(self):
         """Address, Prometheus label, anonymous report ID and name or None of each line.
@@ -227,10 +348,16 @@ class Stream:
             ]
         # The receiver confirms what arrives, so this also notices when nothing gets through.
         self.count(now, total.get("srtla_ack_entries_total", 0))
+        if MODE == "srtla":
+            sent, ended = drain_progress(self.progress_sock) if self.progress_sock else (None, False)
+            stalled, stall_since = self.stall.step(time.monotonic(), time.time(), answer, sent, ended)
+            samples.append(("suspected_stall", stalled, None))
+            if stall_since is not None:
+                samples.append(("suspected_stall_since_timestamp_seconds", stall_since, None))
         return bitrate, samples
 
     def single(self, now):
-        """Bitrate and samples of srt. ffmpeg only knows how much it handed to SRT, and stops without an answer."""
+        """Bitrate and samples of srt. ffmpeg only counts local output bytes, not whether the receiver reads."""
         self.sent = read_number("sent")
         sent = self.sent or 0
         if sent < self.counter:
@@ -383,6 +510,7 @@ def main():
     stream, server = Stream(), None
     write_failed = file_failed = False
     while True:
+        stream.progress_sock = stream.progress_sock or open_progress_socket()
         Handler.text = stream.page()
         # Starting again would count from 0 again, so go on without the file.
         try:
