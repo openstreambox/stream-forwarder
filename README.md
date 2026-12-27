@@ -211,16 +211,17 @@ container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to th
 ## Lending lines to a stream elsewhere
 
 The same image can also lend this computer's internet lines as Moblink relays to a stream that runs elsewhere, for
-example on a phone. This role runs in its own container (`lend.yml`), without root, without capabilities, with a
-read-only file system and without touching a running forwarder.
+example on a phone. This role runs in its own container (`lend.yml`) with its own local image tag
+(`stream-forwarder:lend-local`), without root, without capabilities, with a read-only file system and without touching
+a running forwarder.
 
 ```bash
-docker compose -f lend.yml up -d --build
-# Or alongside the forwarder in the same compose project:
-docker compose -f docker-compose.yml -f lend.yml up -d --build
+docker compose -f lend.yml up -d --build lend
+# Or alongside a running forwarder without recreating it:
+docker compose -f docker-compose.yml -f lend.yml up -d --no-deps --build lend
 ```
 
-Check the lending settings without starting any relay:
+Check the lending settings and host routing fallbacks without starting any relay:
 
 ```bash
 docker compose -f lend.yml run --rm lend check
@@ -228,24 +229,44 @@ docker compose -f lend.yml run --rm lend check
 
 | Variable | Meaning |
 |---|---|
-| `LEND_ADDRESSES` | Required. Up to 8 lines separated by commas: `address [name]`, for example `192.0.2.10 cell-a, 192.0.2.11 cell-b` (no weight) |
+| `LEND_ADDRESSES` | Required. Up to 8 fixed IPv4 lines separated by commas: `address [name]`, for example `192.0.2.10 cell-a, 192.0.2.11 cell-b` (no weight) |
 | `LEND_STREAM_URL` | Fixed mode: `ws://host:port` of one Moblink streamer on the LAN |
 | `LEND_PASSWORD` | Fixed mode: Moblink password for `LEND_STREAM_URL` |
 | `LEND_URL` | Server mode: `https://` endpoint polled every 5 s (`http://` is allowed only for `localhost`) |
 | `LEND_TOKEN` | Server mode: bearer token sent in `Authorization: Bearer …` |
-| `LEND_ID` | Optional persistent seed (4 to 64 ASCII letters, digits, `_` or `-`) to derive line UUIDs without writing to the `lend-state` volume |
 
 Set either `LEND_STREAM_URL` and `LEND_PASSWORD`, or `LEND_URL` and `LEND_TOKEN`, not both.
 
-Each line keeps one UUID across restarts and updates (stored in the `lend-state` volume, or derived from `LEND_ID`), so
-two installations do not share IDs. The host network has to send traffic from each address in `LEND_ADDRESSES` out over
-its own line, as with `ADDITIONAL_ADDRESSES`. A line whose address is missing or whose route leaves through another
-interface is paused until its address and route come back, so traffic does not fall back to the default route.
+Each line keeps one UUID across restarts and updates in the `lend-state` volume, locked exclusively while `lend` is
+running. Use a separate `lend-state` volume per installation so two installations never share line IDs.
 
-In server mode, `lend` sends a JSON POST every 5 s with each line's ID, name and known status per stream (`connecting`,
-`password` or `waits`), and reads `{"to": [{"id": "…", "name": "…", "urls": ["ws://…"], "password": "…"}]}` (at most 4
-streams, up to 4 URLs each, using the first answering private IPv4 `ws://` address). Unreachable servers, 5xx answers,
-redirects or invalid responses change nothing for running streams; HTTP 401 or 403 stops all relays and retries slowly.
+`LEND_ADDRESSES` uses fixed IPv4 addresses, because the host's source-policy routing rules depend on each address too.
+If a line's address, carrier or route disappears and returns unchanged, `lend` pauses that line and restarts its relays
+automatically. If a line is renumbered to a different address, update the host's routing rules and `LEND_ADDRESSES`, then
+recreate `lend` (named lines keep their UUID in `lend-state`).
+
+The host network must send traffic from each address in `LEND_ADDRESSES` out over its own line, as with
+`ADDITIONAL_ADDRESSES`. Because `lend` runs without privileges or firewall rights, add a high-metric `unreachable`
+default route in each line's own table so packets cannot fall through to the host's default route while `lend` pauses a
+line whose route disappears:
+
+```bash
+ip route replace default via 192.0.2.1 dev eth1 table 101
+ip route replace unreachable default metric 1000 table 101
+ip rule add pref 100 from 192.0.2.10 lookup 101
+```
+
+If the `lookup 101` rule itself can be removed while the host runs, add a lower-priority unreachable rule before `main`
+(`ip rule add pref 32000 from 192.0.2.10 unreachable`) or a host egress firewall rule that only allows `192.0.2.10` to
+leave via `eth1`. `lend check` warns when a line present on this host has no unreachable fallback before `main`. Without
+that host fallback, a short burst of in-flight packets can leave over the default route before `lend` stops the relay.
+
+In server mode, `lend` sends a JSON POST every 5 s (measured from request start, with a 4 s total limit per request)
+with each line's ID, name and known status per stream (`connecting`, `password` or `waits`), and reads
+`{"to": [{"id": "…", "name": "…", "urls": ["ws://…"], "password": "…"}]}` (at most 4 streams, up to 4 URLs each, using
+the first answering private IPv4 `ws://` address and rotating to the next address after sustained failure to log in).
+Unreachable servers, 5xx answers, redirects, truncated bodies or malformed responses change nothing for running streams;
+HTTP 401 or 403 stops all relays and retries every 60 s.
 
 **Limits.** Lending helps when an internet line fails, not when the Wi-Fi between the streaming device and this host
 does. All lent lines share that LAN path. A line that the device's Wi-Fi already uses brings nothing when lent as well.
