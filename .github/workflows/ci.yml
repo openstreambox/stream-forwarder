@@ -78,11 +78,15 @@ jobs:
           cp example.env .env
           docker compose config --quiet
           MOBLINK_PASSWORD=x docker compose -f docker-compose.yml -f moblink.yml config --quiet
+          docker compose -f lend.yml config --quiet
+          docker compose -f docker-compose.yml -f lend.yml config --quiet
       - name: Build
         run: |
           docker build --target base --tag stream-forwarder:base .
           docker build --tag stream-forwarder:ci .
       - name: Smoke test
-        run: tests/smoke.sh stream-forwarder:ci
+        run: |
+          tests/smoke.sh stream-forwarder:ci
+          tests/lend-smoke.sh stream-forwarder:ci
       - name: File modes with umask 077
         run: tests/modes.sh

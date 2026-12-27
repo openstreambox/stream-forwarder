@@ -4,7 +4,7 @@
 |---|---|---|---|
 | [belacoder](https://github.com/BELABOX/belacoder), © BELABOX project | 6588b6b, changed on 17 December 2026 with the two patches in this repository | GPL-3.0-or-later | Built here |
 | [srtla_send](https://github.com/openstreambox/srtla-send-rs), © Thomas Lekanger | 4.3.0+git20261218.e4fa335.osb5, a fork of [irlserver/srtla_send](https://github.com/irlserver/srtla_send) by way of [CERALIVE/srtla-send-rs](https://github.com/CERALIVE/srtla-send-rs) | MIT | Release package of the fork |
-| [moblink-streamer](https://github.com/datagutt/moblink-rust), © Thomas Lekanger | 1.1.0 | MIT | Release file of the project |
+| [moblink-streamer and moblink-relay](https://github.com/datagutt/moblink-rust), © Thomas Lekanger | 1.1.0 | MIT | Release files of the project |
 | [SRT](https://github.com/Haivision/srt) (libsrt-gnutls), © Haivision | 1.5.3 | MPL-2.0 | Ubuntu 24.04 |
 | [FFmpeg](https://ffmpeg.org) | 6.1.1 | GPL-2.0-or-later, as Ubuntu builds it | Ubuntu 24.04 |
 | [x264](https://www.videolan.org/developers/x264.html) | 0.164 | GPL-2.0-or-later | Ubuntu 24.04 |
@@ -19,10 +19,10 @@ In the image:
 - `/usr/share/doc/<package>/copyright` for every Ubuntu package, with the full GPL and LGPL texts in
   `/usr/share/common-licenses/`
 - `/usr/share/doc/stream-forwarder/LICENSE` for belacoder and for the scripts of this repository
-- `/usr/share/doc/stream-forwarder/srtla_send.txt` and `moblink-streamer.txt` for these two and for everything linked into
-  them: the Rust crates, the Rust standard library and, in moblink-streamer, musl. `notices.sh` makes both files.
-  moblink-streamer 1.1.0 was released without a list of its exact dependencies. The crates that it names itself have the
-  right version there, the others the current one.
+- `/usr/share/doc/stream-forwarder/srtla_send.txt`, `moblink-streamer.txt` and `moblink-relay.txt` for these programs
+  and for everything linked into them: the Rust crates, the Rust standard library and, in the moblink binaries, musl.
+  `notices.sh` makes these files. moblink-rust 1.1.0 was released without a list of its exact dependencies. The crates
+  that each binary names itself have the right version there, the others the current one.
 
 ## Passing on an image
 

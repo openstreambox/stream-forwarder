@@ -208,6 +208,75 @@ docker compose -f docker-compose.yml -f moblink.yml up -d --build
 Relays connect to `ws://<LAN_ADDRESS>:7777`. Keep that port on the LAN, the control connection is not encrypted. The
 container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to the host), as in `moblink.yml`.
 
+## Lending lines to a stream elsewhere
+
+The same image can also lend this computer's internet lines as Moblink relays to a stream that runs elsewhere, for
+example on a phone. This role runs in its own container (`lend.yml`) with its own local image tag
+(`stream-forwarder:lend-local`), without root, without capabilities, with a read-only file system and without touching
+a running forwarder.
+
+```bash
+docker compose -f lend.yml up -d --build lend
+# Or alongside a running forwarder without recreating it:
+docker compose -f docker-compose.yml -f lend.yml up -d --no-deps --build lend
+```
+
+Check the lending settings and host routing fallbacks without starting any relay:
+
+```bash
+docker compose -f lend.yml run --rm lend check
+```
+
+| Variable | Meaning |
+|---|---|
+| `LEND_ADDRESSES` | Required. Up to 8 fixed IPv4 lines separated by commas: `address [name]`, for example `192.0.2.10 cell-a, 192.0.2.11 cell-b` (no weight) |
+| `LEND_STREAM_URL` | Fixed mode: `ws://host:port` of one Moblink streamer on the LAN |
+| `LEND_PASSWORD` | Fixed mode: Moblink password for `LEND_STREAM_URL` |
+| `LEND_URL` | Server mode: `https://` endpoint polled every 5 s (`http://` is allowed only for `localhost`) |
+| `LEND_TOKEN` | Server mode: bearer token sent in `Authorization: Bearer …` |
+
+Set either `LEND_STREAM_URL` and `LEND_PASSWORD`, or `LEND_URL` and `LEND_TOKEN`, not both.
+
+Each line keeps one UUID across restarts and updates in the `lend-state` volume, locked exclusively while `lend` is
+running. Use a separate `lend-state` volume per installation so two installations never share line IDs.
+
+`LEND_ADDRESSES` uses fixed IPv4 addresses, because the host's source-policy routing rules depend on each address too.
+If a line's address, carrier or route disappears and returns unchanged, `lend` pauses that line and restarts its relays
+automatically. If a line is renumbered to a different address, update the host's routing rules and `LEND_ADDRESSES`, then
+recreate `lend` (named lines keep their UUID in `lend-state`).
+
+The host network must send traffic from each address in `LEND_ADDRESSES` out over its own line, as with
+`ADDITIONAL_ADDRESSES`. Because `lend` runs without privileges or firewall rights, add a high-metric `unreachable`
+default route in each line's own table so packets cannot fall through to the host's default route while `lend` pauses a
+line whose route disappears:
+
+```bash
+ip route replace default via 192.0.2.1 dev eth1 table 101
+ip route replace unreachable default metric 1000 table 101
+ip rule add pref 100 from 192.0.2.10 lookup 101
+```
+
+If the `lookup 101` rule itself can be removed while the host runs, add a lower-priority unreachable rule before `main`
+(`ip rule add pref 32000 from 192.0.2.10 unreachable`) or a host egress firewall rule that only allows `192.0.2.10` to
+leave via `eth1`. Without a host fallback, packets can leave over the default route before `lend` stops the relay.
+
+`lend check` can warn about a missing fallback when it can read the line's rules and a default route on another
+interface. These warnings are advisory. A successful check alone cannot confirm how the host will route packets
+during an outage.
+
+In server mode, `lend` sends a JSON POST every 5 s (measured from request start, with a 4 s total limit per request)
+with each line's ID, name and known status per stream (`connecting`, `password` or `waits`), and reads
+`{"to": [{"id": "…", "name": "…", "urls": ["ws://…"], "password": "…"}]}` (at most 4 streams, up to 4 URLs each, using
+the first answering private IPv4 `ws://` address and rotating to the next address after sustained failure to log in).
+Use `Content-Length` or chunked transfer encoding, including for a refusal with an empty body. The client discards
+incomplete replies and invalid snapshots. A connection error, redirect or 5xx reply leaves current streams running.
+A complete HTTP 401 or 403 stops all relays and sets the retry interval to 60 s.
+
+**Limits.** Lending helps when an internet line fails, not when the Wi-Fi between the streaming device and this host
+does. All lent lines share that LAN path. A line that the device's Wi-Fi already uses brings nothing when lent as well.
+The streaming device and this host must reach each other directly: TCP from here to the device's Moblink port, and UDP
+from the device to any port here.
+
 ## Who can read the addresses
 
 ffmpeg and belacoder get the passphrase, the stream ID and the source URL in their environment, which only processes of
@@ -218,8 +287,9 @@ gets its publish URL the same way. Inside the container, `/run/forwarder/pipelin
 `/run/forwarder/run.log` the last error output. Only the user of the container can read them, and both are only kept in
 memory.
 
-The Moblink password is still visible in the process list, because the Moblink streamer only takes it as an argument.
-Whoever can use Docker can read all settings of the container.
+The Moblink password is still visible in the process list, because `moblink-streamer` and `moblink-relay` only take it
+as an argument. `LEND_TOKEN` and relay passwords never appear in logs or `check` output. Whoever can use Docker can read
+all settings of the container.
 
 With a passphrase `adapt` encrypts with AES-128 and ignores `pbkeylen`.
 
@@ -239,12 +309,14 @@ fetched from the current package lists first, in a stage of their own that the i
 Every change goes through `.github/workflows/ci.yml`: ruff, mypy and the report tests for the Python files, ShellCheck
 and shfmt for the scripts, hadolint for the Dockerfile, actionlint and zizmor for the workflows, and `tests/smoke.sh` on
 a new build. The smoke test streams a test picture through MediaMTX and the image, in `srt` and through the pipeline of
-`adapt`. `tests/modes.sh` builds the image again from a copy made with umask 077 and checks that its files are still
-readable. The Python-based checks are pinned with their hashes in `uv.lock`:
+`adapt`. `tests/lend-smoke.sh` lends two lines between container networks and interrupts one. `tests/modes.sh` builds
+the image again from a copy made with umask 077 and checks that its files are still readable. The Python-based checks
+are pinned with their hashes in `uv.lock`:
 
 ```bash
 uv run --only-group check ruff check      # likewise ruff format --check, mypy, shellcheck, actionlint, zizmor .
 tests/smoke.sh stream-forwarder:local
+tests/lend-smoke.sh stream-forwarder:local
 tests/modes.sh
 ```
 
