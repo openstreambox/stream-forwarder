@@ -1,5 +1,6 @@
 *
 !*.sh
+!lend.py
 !metrics.py
 !reports.py
 !*.patch

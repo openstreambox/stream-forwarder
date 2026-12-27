@@ -56,10 +56,15 @@ RUN dpkg -i /tmp/srtla.deb && rm /tmp/srtla.deb /var/log/dpkg.log && srtla_send 
 ADD --checksum=sha256:6d8823b1fb9a30576214cb7cb68fab8c2d395b166315e37fa756400ae0ed92b4 --chmod=755 \
     https://github.com/datagutt/moblink-rust/releases/download/v1.1.0/moblink-streamer-x86_64-unknown-linux-musl \
     /usr/local/bin/moblink-streamer
+ADD --checksum=sha256:12cb09dd7de17ec79fcad1901cd7883d39f3565fdb22b3425fc4625d8a003171 --chmod=755 \
+    https://github.com/datagutt/moblink-rust/releases/download/v1.1.0/moblink-relay-x86_64-unknown-linux-musl \
+    /usr/local/bin/moblink-relay
 COPY --from=belacoder /src/belacoder/belacoder /usr/local/bin/
 # Files from the checkout get an explicit mode: in a checkout made with umask 077 they are 0600, see tests/modes.sh.
-COPY --chmod=755 forward.sh metrics.py moblink.sh test-picture.sh /usr/local/bin/
+COPY --chmod=755 forward.sh lend.py metrics.py moblink.sh test-picture.sh /usr/local/bin/
 COPY --chmod=644 reports.py /usr/local/bin/
+# State directory for persistent relay line IDs when lend.yml mounts a volume as nobody.
+RUN install -d -o nobody -g nogroup -m 0755 /var/lib/stream-forwarder
 # Licences and the source of belacoder as it was built here.
 COPY --from=belacoder /src/belacoder-source.tar.xz /usr/share/doc/stream-forwarder/
 COPY --chmod=644 LICENSE THIRD_PARTY.md notices /usr/share/doc/stream-forwarder/

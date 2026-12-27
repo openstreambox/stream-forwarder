@@ -208,6 +208,50 @@ docker compose -f docker-compose.yml -f moblink.yml up -d --build
 Relays connect to `ws://<LAN_ADDRESS>:7777`. Keep that port on the LAN, the control connection is not encrypted. The
 container needs its interfaces to be named `eth0` (LAN) and `eth1` (bridge to the host), as in `moblink.yml`.
 
+## Lending lines to a stream elsewhere
+
+The same image can also lend this computer's internet lines as Moblink relays to a stream that runs elsewhere, for
+example on a phone. This role runs in its own container (`lend.yml`), without root, without capabilities, with a
+read-only file system and without touching a running forwarder.
+
+```bash
+docker compose -f lend.yml up -d --build
+# Or alongside the forwarder in the same compose project:
+docker compose -f docker-compose.yml -f lend.yml up -d --build
+```
+
+Check the lending settings without starting any relay:
+
+```bash
+docker compose -f lend.yml run --rm lend check
+```
+
+| Variable | Meaning |
+|---|---|
+| `LEND_ADDRESSES` | Required. Up to 8 lines separated by commas: `address [name]`, for example `192.0.2.10 cell-a, 192.0.2.11 cell-b` (no weight) |
+| `LEND_STREAM_URL` | Fixed mode: `ws://host:port` of one Moblink streamer on the LAN |
+| `LEND_PASSWORD` | Fixed mode: Moblink password for `LEND_STREAM_URL` |
+| `LEND_URL` | Server mode: `https://` endpoint polled every 5 s (`http://` is allowed only for `localhost`) |
+| `LEND_TOKEN` | Server mode: bearer token sent in `Authorization: Bearer …` |
+| `LEND_ID` | Optional persistent seed (4 to 64 ASCII letters, digits, `_` or `-`) to derive line UUIDs without writing to the `lend-state` volume |
+
+Set either `LEND_STREAM_URL` and `LEND_PASSWORD`, or `LEND_URL` and `LEND_TOKEN`, not both.
+
+Each line keeps one UUID across restarts and updates (stored in the `lend-state` volume, or derived from `LEND_ID`), so
+two installations do not share IDs. The host network has to send traffic from each address in `LEND_ADDRESSES` out over
+its own line, as with `ADDITIONAL_ADDRESSES`. A line whose address is missing or whose route leaves through another
+interface is paused until its address and route come back, so traffic does not fall back to the default route.
+
+In server mode, `lend` sends a JSON POST every 5 s with each line's ID, name and known status per stream (`connecting`,
+`password` or `waits`), and reads `{"to": [{"id": "…", "name": "…", "urls": ["ws://…"], "password": "…"}]}` (at most 4
+streams, up to 4 URLs each, using the first answering private IPv4 `ws://` address). Unreachable servers, 5xx answers,
+redirects or invalid responses change nothing for running streams; HTTP 401 or 403 stops all relays and retries slowly.
+
+**Limits.** Lending helps when an internet line fails, not when the Wi-Fi between the streaming device and this host
+does. All lent lines share that LAN path. A line that the device's Wi-Fi already uses brings nothing when lent as well.
+The streaming device and this host must reach each other directly: TCP from here to the device's Moblink port, and UDP
+from the device to any port here.
+
 ## Who can read the addresses
 
 ffmpeg and belacoder get the passphrase, the stream ID and the source URL in their environment, which only processes of
@@ -218,8 +262,9 @@ gets its publish URL the same way. Inside the container, `/run/forwarder/pipelin
 `/run/forwarder/run.log` the last error output. Only the user of the container can read them, and both are only kept in
 memory.
 
-The Moblink password is still visible in the process list, because the Moblink streamer only takes it as an argument.
-Whoever can use Docker can read all settings of the container.
+The Moblink password is still visible in the process list, because `moblink-streamer` and `moblink-relay` only take it
+as an argument. `LEND_TOKEN` and relay passwords never appear in logs or `check` output. Whoever can use Docker can read
+all settings of the container.
 
 With a passphrase `adapt` encrypts with AES-128 and ignores `pbkeylen`.
 

@@ -87,7 +87,7 @@ The files below are the source that goes with both images:
 
 - \`ubuntu-sources.tar\`: the source packages of every Ubuntu package in the images, in exactly these versions, with their checksums in \`sources/SHA256SUMS\`
 - \`belacoder-source.tar.xz\`: belacoder as it was built for the images, with the patches applied and a dated list of the changes in \`CHANGES\`
-- \`notices.tar.xz\`: the licence and the notices for belacoder, srtla_send, moblink-streamer and everything linked into them
+- \`notices.tar.xz\`: the licence and the notices for belacoder, srtla_send, moblink-streamer, moblink-relay and everything linked into them
 - \`SHA256SUMS\`: checksums of these three files
 NOTES
 echo "release/ has the files of $version"

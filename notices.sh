@@ -1,5 +1,5 @@
 #!/bin/bash
-# Collects the licence texts of everything that is linked into srtla_send and moblink-streamer into notices/.
+# Collects the licence texts of everything that is linked into srtla_send, moblink-streamer and moblink-relay into notices/.
 # usage: notices.sh [directory for downloads]
 # Run it again after changing either version in the Dockerfile. Needs cargo, curl, dpkg-deb, git and python3.
 set -euo pipefail
@@ -32,9 +32,10 @@ collect() {
 }
 locked=1 collect srtla_send x86_64-unknown-linux-gnu ''
 locked='' collect moblink-streamer x86_64-unknown-linux-musl 1.2.5
+locked='' collect moblink-relay x86_64-unknown-linux-musl 1.2.5
 
 mkdir -p "$here/notices"
-python3 -I - "$here/notices" srtla_send moblink-streamer << 'P'
+python3 -I - "$here/notices" srtla_send moblink-streamer moblink-relay << 'P'
 import re, sys, tarfile, urllib.request
 from pathlib import Path
 

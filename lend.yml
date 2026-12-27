@@ -1,0 +1,35 @@
+# Lends this host's lines as Moblink relays to a stream running elsewhere, for example on a phone:
+#   docker compose -f lend.yml up -d --build
+# Or alongside the forwarder, in a container of its own:
+#   docker compose -f docker-compose.yml -f lend.yml up -d --build
+services:
+  lend:
+    build: .
+    image: stream-forwarder:local
+    restart: unless-stopped
+    init: true
+    # Host network: each line leaves from its own address on this host, and relays reach the stream on the LAN.
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+    volumes:
+      - lend-state:/var/lib/stream-forwarder
+    environment:
+      LEND_ADDRESSES: ${LEND_ADDRESSES:-}
+      LEND_URL: ${LEND_URL:-}
+      LEND_TOKEN: ${LEND_TOKEN:-}
+      LEND_STREAM_URL: ${LEND_STREAM_URL:-}
+      LEND_PASSWORD: ${LEND_PASSWORD:-}
+      LEND_ID: ${LEND_ID:-}
+      LEND_STATE_DIR: /var/lib/stream-forwarder
+    entrypoint: ["/usr/bin/python3", "/usr/local/bin/lend.py"]
+
+volumes:
+  lend-state:
