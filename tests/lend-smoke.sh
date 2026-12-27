@@ -22,6 +22,9 @@ wan_net="10.$octet.99"
 fail() { echo "FAIL: $*" >&2 && exit 1; }
 
 cleanup() {
+  if [ "$?" -ne 0 ]; then
+    docker logs --timestamps "$name-lend" >&2 || true
+  fi
   docker compose -p "$name-iso" -f "$here/docker-compose.yml" -f "$here/lend.yml" -f "$work/iso.yml" \
     down -v --remove-orphans > /dev/null 2>&1 || true
   for c in lend lend2 lend3 phone net receiver router churn; do
@@ -243,7 +246,6 @@ print("yes" if by_name.get("cell-a") == sys.argv[3] and by_name.get("cell-b") ==
     fi
     sleep 0.5
   done
-  docker logs "$name-lend"
   fail "did not reach expected line states ($want_a, $want_b); last post: $(last_post)"
 }
 wait_for_tun() {
@@ -560,6 +562,8 @@ while True:
 docker exec -d "$name-phone" moblink-streamer --name phone --id phone --password smoke-pw-2 \
   --no-log-timestamps --websocket-server-port 7778 --destination-address "$wan_net.2" --destination-port 5000
 set_stub "{\"status\":200,\"hang\":false,\"short_by\":0,\"body\":{\"to\":[{\"id\":\"$stream_id\",\"name\":\"Cam 1\",\"urls\":[\"ws://$lan_net.2:7779\",\"ws://$lan_net.2:7778\"],\"password\":\"smoke-pw-2\"}]}}"
+# The previous login also reported waits. Observe the silent listener before accepting a new login.
+wait_for_states connecting connecting
 wait_for_states waits waits
 wait_for_tun cell-a
 wait_for_tun cell-b
