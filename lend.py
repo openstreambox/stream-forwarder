@@ -353,7 +353,10 @@ def parse_line_entries(raw: str) -> tuple[tuple[LineSpec, ...], tuple[str, ...]]
 def parse_server_url(raw: str) -> tuple[str, str, int, str]:
     if not raw or has_control_chars(raw) or any(ch.isspace() for ch in raw):
         raise ConfigError("LEND_URL can't contain spaces or control characters")
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as err:
+        raise ConfigError("LEND_URL has to look like https://host/path") from err
     if parsed.scheme not in ("https", "http"):
         raise ConfigError("LEND_URL has to use https:// (http:// is only allowed for localhost)")
     if parsed.username is not None or parsed.password is not None:
@@ -383,7 +386,10 @@ def parse_server_url(raw: str) -> tuple[str, str, int, str]:
 def parse_fixed_stream_url(raw: str) -> str:
     if not raw or has_control_chars(raw) or any(ch.isspace() for ch in raw):
         raise ConfigError("LEND_STREAM_URL can't contain spaces or control characters")
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as err:
+        raise ConfigError("LEND_STREAM_URL has to look like ws://host:port") from err
     if parsed.scheme != "ws":
         raise ConfigError("LEND_STREAM_URL has to look like ws://host:port")
     if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:

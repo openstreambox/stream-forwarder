@@ -225,6 +225,14 @@ class LendSettingsTest(unittest.TestCase):
         self.assertFalse(hasattr(cfg, "lend_id"))
 
 
+class BrokenUrlTest(unittest.TestCase):
+    def test_unclosed_bracket_is_a_settings_error(self) -> None:
+        with self.assertRaisesRegex(lend.ConfigError, "LEND_URL has to look like"):
+            lend.parse_server_url("https://[::1")
+        with self.assertRaisesRegex(lend.ConfigError, "LEND_STREAM_URL has to look like"):
+            lend.parse_fixed_stream_url("ws://[::1")
+
+
 class LineIdPersistenceTest(unittest.TestCase):
     def test_state_file_persists_locks_and_rejects_duplicates(self) -> None:
         lines, _ = lend.parse_line_entries("192.0.2.10 cell-a, 192.0.2.11")

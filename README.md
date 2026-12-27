@@ -309,12 +309,14 @@ fetched from the current package lists first, in a stage of their own that the i
 Every change goes through `.github/workflows/ci.yml`: ruff, mypy and the report tests for the Python files, ShellCheck
 and shfmt for the scripts, hadolint for the Dockerfile, actionlint and zizmor for the workflows, and `tests/smoke.sh` on
 a new build. The smoke test streams a test picture through MediaMTX and the image, in `srt` and through the pipeline of
-`adapt`. `tests/modes.sh` builds the image again from a copy made with umask 077 and checks that its files are still
-readable. The Python-based checks are pinned with their hashes in `uv.lock`:
+`adapt`. `tests/lend-smoke.sh` lends two lines between container networks and interrupts one. `tests/modes.sh` builds
+the image again from a copy made with umask 077 and checks that its files are still readable. The Python-based checks
+are pinned with their hashes in `uv.lock`:
 
 ```bash
 uv run --only-group check ruff check      # likewise ruff format --check, mypy, shellcheck, actionlint, zizmor .
 tests/smoke.sh stream-forwarder:local
+tests/lend-smoke.sh stream-forwarder:local
 tests/modes.sh
 ```
 
