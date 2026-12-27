@@ -18,6 +18,7 @@ import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import lend
 
@@ -74,9 +75,12 @@ def _nl_route(
     dst_len: int = 0,
     oif: int | None = None,
     rtm_type: int = lend.RTN_UNICAST,
+    metric: int = 0,
 ) -> bytes:
     hdr = struct.pack("=BBBBBBBBI", socket.AF_INET, dst_len, 0, 0, table if table < 256 else 0, 0, 0, rtm_type, 0)
     attrs = _pack_rta(lend.RTA_TABLE, struct.pack("=I", table))
+    if metric:
+        attrs += _pack_rta(lend.RTA_PRIORITY, struct.pack("=I", metric))
     if dst is not None:
         attrs += _pack_rta(lend.RTA_DST, socket.inet_aton(dst))
     if oif is not None:
@@ -359,6 +363,12 @@ class ServerResponseParsingTest(unittest.TestCase):
             with self.subTest(body=body[:80]), self.assertRaises(lend.ProtocolError):
                 lend.parse_server_response(body)
 
+    def test_malformed_alternative_rejects_the_snapshot(self) -> None:
+        for bad in ("ws://[::1", "ws://a\uff0fb:80", "ws://host:65536", "ws://:80", "ws://[bad]:1", {}, None):
+            entry = {"id": str(uuid.uuid4()), "urls": ["ws://10.0.0.1:42", bad], "password": "pw"}
+            with self.subTest(bad=bad), self.assertRaises(lend.ProtocolError):
+                lend.parse_server_response(json.dumps({"to": [entry]}).encode())
+
     def test_stream_with_only_non_private_urls_is_marked_skipped(self) -> None:
         sid = str(uuid.uuid4())
         body = json.dumps(
@@ -393,11 +403,8 @@ class FakeNetworkProbe(lend.NetworkProbe):
     def up_ipv4_addresses(self) -> tuple[dict[str, str], dict[str, int]]:
         return dict(self.addrs), dict(self.ifindexes)
 
-    def route_info(self, source_ip: str, dest_ip: str | None = None) -> tuple[str | None, int | None]:
-        dev = self.routes.get(source_ip)
-        if dev is None:
-            return None, None
-        return dev, self.tables.get(source_ip, lend.RT_TABLE_MAIN)
+    def route_info(self, source_ip: str, dest_ip: str) -> lend.Route:
+        return lend.Route(self.routes.get(source_ip), self.tables.get(source_ip, lend.RT_TABLE_MAIN))
 
     def rules(self) -> list[dict[str, Any]] | None:
         return self.rule_list
@@ -461,6 +468,7 @@ class MockControlServer:
         self.headers: dict[str, str] = {}
         self.hang = False
         self.delay_s = 0.0
+        self.raw_response: bytes | None = None
         self.short_by = 0
         self.drip_delay_s = 0.0
         self.redirect_hit = False
@@ -491,6 +499,9 @@ class MockControlServer:
                     extra = dict(parent.headers)
                     short_by = parent.short_by
                     drip_delay_s = parent.drip_delay_s
+                if parent.raw_response is not None:
+                    self.wfile.write(parent.raw_response)
+                    return
                 if hang:
                     parent.unblock.wait(timeout=15)
                     return
@@ -527,6 +538,75 @@ class MockControlServer:
 
 
 class ServerClientTest(unittest.TestCase):
+    def test_only_complete_frames_end_a_stream(self) -> None:
+        srv = MockControlServer()
+        self.addCleanup(srv.close)
+        client = lend.ServerClient(lend.ServerTarget("http", "127.0.0.1", srv.port, "/", "tok"))
+        sup = lend.Supervisor(lend.Settings((), (), None, None, ""))
+        self.addCleanup(sup.run)
+        self.addCleanup(sup.request_stop)
+        sid = str(uuid.uuid4())
+        spec = lend.StreamSpec(sid, "Cam", ("ws://10.0.0.1:42",), "pw")
+        for frame in (
+            b'HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{"to":[]}',
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{"to":[]}\r\n0\r\n\r\n',
+        ):
+            sup._apply_streams((spec,))
+            for cut in range(len(frame) + 1):
+                srv.raw_response = frame[:cut]
+                try:
+                    status, body = client.post({})
+                except (OSError, http.client.HTTPException, lend.ProtocolError):
+                    self.assertLess(cut, len(frame))
+                else:
+                    sup._handle_poll_result("poll_ok", (sup.poll_seq, status, body), time.monotonic())
+                    self.assertEqual(cut, len(frame))
+                self.assertEqual(sid in sup.streams, cut < len(frame))
+
+    def test_refusals_also_require_unambiguous_complete_framing(self) -> None:
+        for response in (
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nNote: end\r\n\r\n",
+        ):
+            for cut in range(len(response)):
+                with self.subTest(cut=cut), self.assertRaises(lend.ProtocolError):
+                    lend._read_response(io.BytesIO(response[:cut]))
+            self.assertEqual(lend._read_response(io.BytesIO(response))[0], int(response.split()[1]))
+        for framing in (
+            b"Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"Transfer-Encoding: chunked\r\n\r\n1\r\nx!!0\r\n\r\n",
+        ):
+            with self.assertRaises(lend.ProtocolError):
+                lend._read_response(io.BytesIO(b"HTTP/1.1 401 Unauthorized\r\n" + framing))
+
+    def test_expired_lookup_cannot_send_after_successor(self) -> None:
+        srv = MockControlServer()
+        self.addCleanup(srv.close)
+        client = lend.ServerClient(lend.ServerTarget("http", "localhost", srv.port, "/", "tok"), timeout=0.5)
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "resolving"
+            # Install the delay in the request process before it imports the client.
+            startup = Path(folder) / "sitecustomize.py"
+            startup.write_text(
+                f"""import os, socket, time
+def slow(*args, **kwargs):
+    with open({str(marker)!r}, "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(1)
+    return lookup(*args, **kwargs)
+lookup = socket.getaddrinfo
+socket.getaddrinfo = slow
+"""
+            )
+            with patch.dict(os.environ, PYTHONPATH=folder), self.assertRaises(TimeoutError):
+                client.post({"seq": 1})
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(marker.read_text()), 0)
+            self.assertEqual(client.post({"seq": 2})[0], 200)
+            time.sleep(0.7)
+            self.assertEqual([body for _, body in srv.requests], [{"seq": 2}])
+
     def test_no_redirects_size_limit_incomplete_and_abort(self) -> None:
         srv = MockControlServer()
         self.addCleanup(srv.close)
@@ -570,53 +650,19 @@ class ServerClientTest(unittest.TestCase):
 
         t0 = time.monotonic()
         threading.Thread(target=call, daemon=True).start()
-        time.sleep(0.15)
+        while len(srv.requests) < 4 and time.monotonic() - t0 < 1:
+            time.sleep(0.01)
+        self.assertEqual(len(srv.requests), 4)
+        worker = client._active
+        self.assertIsNotNone(worker)
         client.abort()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(worker.pid, 0)
         self.assertTrue(done.wait(timeout=2.0))
         self.assertTrue(errors)
         self.assertLess(time.monotonic() - t0, 1.5)
 
-    def test_truncated_chunked_and_hard_deadline_on_drip_and_headers(self) -> None:
-        # 1. Truncated chunked response raises ProtocolError
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(1)
-        self.addCleanup(sock.close)
-
-        def send_trunc_chunked() -> None:
-            conn, _ = sock.accept()
-            req = b""
-            while b"\r\n\r\n" not in req:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                req += chunk
-            hdr, _, rest = req.partition(b"\r\n\r\n")
-            cl = next(
-                (
-                    int(line.split(b":", 1)[1].strip())
-                    for line in hdr.splitlines()
-                    if line.lower().startswith(b"content-length:")
-                ),
-                0,
-            )
-            while len(rest) < cl:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                rest += chunk
-            conn.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{"to":[]}\r\n')
-            conn.shutdown(socket.SHUT_WR)
-            conn.close()
-
-        threading.Thread(target=send_trunc_chunked, daemon=True).start()
-        c_chunk = lend.ServerClient(
-            lend.ServerTarget("http", "127.0.0.1", sock.getsockname()[1], "/", "tok"), timeout=2.0
-        )
-        with self.assertRaises(lend.ProtocolError):
-            c_chunk.post({})
-
-        # 2. Dripping body respects total hard deadline
+    def test_hard_deadline_on_drip_and_headers(self) -> None:
         srv = MockControlServer()
         self.addCleanup(srv.close)
         srv.body = b'{"to":[]}'
@@ -627,7 +673,7 @@ class ServerClientTest(unittest.TestCase):
             c_drip.post({})
         self.assertLess(time.monotonic() - t0, 0.7)
 
-        # 3. Hung headers respect total hard deadline
+        # Hung headers respect the same deadline.
         srv.drip_delay_s = 0.0
         srv.hang = True
         c_hang = lend.ServerClient(lend.ServerTarget("http", "127.0.0.1", srv.port, "/", "tok"), timeout=0.4)
@@ -897,7 +943,8 @@ class SupervisorLifecycleTest(unittest.TestCase):
             state_dir=str(self.tmp),
         )
         sup = lend.Supervisor(settings, relay_bin="/bin/false", net_probe=probe)
-        self.addCleanup(sup._stop_all_relays)
+        self.addCleanup(sup.run)
+        self.addCleanup(sup.request_stop)
         sid = str(uuid.uuid4())
         now = time.monotonic()
 
@@ -932,6 +979,44 @@ class SupervisorLifecycleTest(unittest.TestCase):
         sup._apply_streams(())
         self.assertEqual(sup.restart_after, {})
 
+    def test_destination_route_can_use_another_table(self) -> None:
+        addr, dest = "192.0.2.11", "198.51.100.1"
+        probe = FakeNetworkProbe({addr: "eth2"}, {addr: "eth2"}, tables={addr: 102})
+        settings = lend.Settings(self._make_lines(addr + " cell-b"), (), None, None, str(self.tmp))
+        sup = lend.Supervisor(settings, net_probe=probe)
+        self.addCleanup(sup.run)
+        self.addCleanup(sup.request_stop)
+        sup.observed_dests["fixed"] = dest
+        with patch.object(probe, "route_info", side_effect=[lend.Route("eth2", 102), lend.Route("eth2", 103)]):
+            sup.refresh_lines()
+        for table, expected in ((102, []), (103, [addr])):
+            event = _nl_route(lend.RTM_DELROUTE, table=table, dst=dest, dst_len=32, oif=20)
+            self.assertEqual(sup._affected_lines(lend.parse_netlink_events(event)[0])[0], expected)
+        hdr = struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 0, 0, 0, 1, 0)
+        rule = _pack_nlmsg(lend.RTM_NEWRULE, hdr + _pack_rta(lend.RTA_DST, socket.inet_aton(dest)))
+        event = lend.parse_netlink_events(rule)[0]
+        self.assertEqual(sup._affected_lines(event)[0], [addr])
+        sup.observed_dests.clear()
+        self.assertEqual(sup._affected_lines(event)[0], [])
+        probe.tables[addr] = 104
+        sup.refresh_lines()
+        self.assertEqual(sup.line_status[addr].generation, 1)
+
+    def test_failed_snapshot_preparation_preserves_previous_session(self) -> None:
+        sup = lend.Supervisor(lend.Settings((), (), None, None, str(self.tmp)))
+        self.addCleanup(sup.run)
+        self.addCleanup(sup.request_stop)
+        sid = str(uuid.uuid4())
+        spec = lend.StreamSpec(sid, "Cam", ("ws://10.0.0.1:42",), "pw")
+        sup._apply_streams((spec,))
+        before = sup.streams[sid]
+        replacement = {"id": str(uuid.uuid4()), "urls": ["ws://10.0.0.2:43"], "password": "changed"}
+        body = json.dumps({"to": [replacement]}).encode()
+        with patch("lend.StreamState", side_effect=ValueError("private data")):
+            sup._handle_poll_result("poll_ok", (sup.poll_seq, 200, body), time.monotonic())
+        self.assertIs(sup.streams[sid], before)
+        self.assertNotIn("private data", sup.last_server_error)
+
     def test_netlink_burst_coalescing_carrier_and_unrelated_events(self) -> None:
         probe = FakeNetworkProbe(
             addrs={"192.0.2.10": "eth1", "192.0.2.11": "eth2"},
@@ -953,7 +1038,8 @@ class SupervisorLifecycleTest(unittest.TestCase):
             net_poll_interval=10.0,
             burst_coalesce=0.05,
         )
-        self.addCleanup(sup._stop_all_relays)
+        self.addCleanup(sup.run)
+        self.addCleanup(sup.request_stop)
         now = time.monotonic()
         sup.refresh_lines()
         sup.reconcile(now)
@@ -974,6 +1060,10 @@ class SupervisorLifecycleTest(unittest.TestCase):
             + _nl_route(lend.RTM_NEWROUTE, table=254, dst="172.18.0.0", dst_len=16, oif=99)
             + _nl_rule(lend.RTM_NEWRULE, src="172.18.0.5", src_len=32, table=200)
             + _nl_rule(lend.RTM_NEWRULE, iif=b"veth99", table=200)
+            + _nl_route(lend.RTM_NEWROUTE, table=199, dst="198.51.100.1", dst_len=32, oif=20)
+            + _nl_route(lend.RTM_NEWROUTE, table=102, dst="198.51.100.1", dst_len=32, oif=20)
+            + _nl_route(lend.RTM_NEWROUTE, table=199, oif=20)
+            + _nl_route(lend.RTM_NEWROUTE, table=102, rtm_type=lend.RTN_UNREACHABLE, metric=1000)
         )
         sup._apply_netlink_events(lend.parse_netlink_events(unrelated), now)
         sup.refresh_lines()
@@ -1018,6 +1108,33 @@ class SupervisorLifecycleTest(unittest.TestCase):
         sup.reconcile(t3 + 0.1)
         self.assertNotEqual(sup.relays[("192.0.2.10", "fixed")].proc.pid, pid_a0)
         self.assertNotEqual(sup.relays[("192.0.2.11", "fixed")].proc.pid, pid_b2)
+
+    def test_late_rotation_after_login_or_password_refusal(self) -> None:
+        self.mode_file.write_text("always_silent")
+        addr = "192.0.2.10"
+        urls = ("ws://10.0.0.2:4001", "ws://10.0.0.2:4002")
+        spec = lend.StreamSpec("cam", "Cam", urls, "pw")
+        settings = lend.Settings(self._make_lines(addr + " cell-a"), (), None, spec, str(self.tmp))
+        for status in ("Connected to streamer", "Wrong password"):
+            with self.subTest(status=status):
+                sup = lend.Supervisor(
+                    settings, relay_bin=str(self.stub_relay), probe_fn=lambda candidates: candidates[0]
+                )
+                self.addCleanup(sup.run)
+                self.addCleanup(sup.request_stop)
+                sup.line_status[addr].ready = True
+                now = time.monotonic()
+                sup.reconcile(now)
+                relay = sup.relays[addr, "cam"]
+                stream = sup.streams["cam"]
+                stream.unconnected_since = now - 10
+                sup.reconcile(now)
+                self.wait_until(lambda s=sup: not s.events.empty())
+                sup._process_relay_log(relay, "Status: " + status)
+                sup._drain_events(now)
+                sup.reconcile(now)
+                self.assertEqual(stream.active_url, urls[0])
+                self.assertIs(sup.relays[addr, "cam"], relay)
 
     def test_second_address_rotation_and_backoff_on_silent_listener(self) -> None:
         self.mode_file.write_text("silent_first", encoding="utf-8")

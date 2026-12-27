@@ -123,6 +123,7 @@ ip addr add $line2_net.10/24 dev line2a
 printf '%s\n' \"\$lan_dev\" > /tmp/lan_dev
 printf '%s\n' \"\$line1_dev\" > /tmp/line1_dev
 printf '%s\n' line2a > /tmp/line2_dev
+printf '%s\n' \"\$line2_raw\" > /tmp/line2_raw
 ip route replace default via $lan_net.254 dev \"\$lan_dev\"
 ip route replace default via $line1_net.254 dev \"\$line1_dev\" table 101
 ip route replace unreachable default metric 1000 table 101
@@ -134,6 +135,7 @@ ip rule add pref 101 from $line2_net.10 lookup 102
 lan_dev=$(docker exec "$name-net" cat /tmp/lan_dev)
 line1_dev=$(docker exec "$name-net" cat /tmp/line1_dev)
 line2_dev=$(docker exec "$name-net" cat /tmp/line2_dev)
+line2_raw=$(docker exec "$name-net" cat /tmp/line2_raw)
 
 # Check host fallback warning: table 102 currently lacks unreachable default -> warns only for cell-b.
 warn_out=$(docker run --rm --network "container:$name-net" "${hardened[@]}" \
@@ -149,7 +151,7 @@ clean_out=$(docker run --rm --network "container:$name-net" "${hardened[@]}" \
   -e LEND_URL="http://localhost:18080/lend" -e LEND_TOKEN="smoke-token-secret" \
   --entrypoint /usr/bin/python3 "$image" /usr/local/bin/lend.py check 2>&1)
 [ -z "$clean_out" ] || fail "expected no fallback warning after adding unreachable default, got: $clean_out"
-echo "ok: lend check warns without host fallback and passes with it"
+echo "ok: lend check warns without host fallback and is silent with it here"
 
 stream_id="11111111-2222-4333-8444-555555555555"
 set_stub() {
@@ -281,49 +283,26 @@ for i in range(count):
 assert got == count, f"got {got}/{count} echoes on {suffix}"
 ' "$suffix" "$count" "$wan_net.2"
 }
-start_egress_capture() {
-  local duration=$1
-  docker exec "$name-net" rm -f /tmp/cap-ready /tmp/cap-result.json
-  docker exec -d "$name-net" python3 -c "
-import collections, json, socket, time
-s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-s.settimeout(0.1)
-src = socket.inet_aton('$line2_net.10')
-dst = socket.inet_aton('$wan_net.2')
-out = collections.Counter()
-end = time.monotonic() + $duration
-open('/tmp/cap-ready', 'w').close()
-while time.monotonic() < end:
-    try:
-        pkt, info = s.recvfrom(2048)
-    except socket.timeout:
-        continue
-    if info[2] != 4 or len(pkt) < 38 or pkt[23] != 17 or pkt[26:30] != src or pkt[30:34] != dst:
-        continue
-    if int.from_bytes(pkt[36:38], 'big') == 5000:
-        out[info[0]] += 1
-open('/tmp/cap-result.json', 'w').write(json.dumps(dict(out)))
-"
-  for _ in $(seq 20); do
-    docker exec "$name-net" test -e /tmp/cap-ready && return 0
-    sleep 0.1
-  done
-  fail "egress capture did not start"
-}
 start_continuous_cell_b() {
   local count=$1 interval=$2
-  docker exec -d "$name-phone" python3 -c "
-import socket, subprocess, time
+  docker exec "$name-phone" python3 -c "
+import errno, socket, subprocess, time
+def addresses():
+    return subprocess.check_output(['ip', '-4', '-o', 'addr'], text=True).splitlines()
+src = next(l.split()[3].split('/')[0] for l in addresses() if '-cell-b ' in l)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-src = next(l.split()[3].split('/')[0] for l in subprocess.check_output(['ip', '-4', '-o', 'addr'], text=True).splitlines() if '-cell-b ' in l)
 s.bind((src, 0))
-for _ in range($count):
+for sent in range($count):
     try:
         s.sendto(b'streamflow', ('$wan_net.2', 5000))
-    except OSError:
+    except OSError as err:
+        if err.errno != errno.ENETUNREACH or not sent or any('inet ' + src + '/' in l for l in addresses()):
+            raise
+        print('sender lost its tunnel after', sent, 'packets:', err)
         break
     time.sleep($interval)
-"
+" &
+  sender=$!
 }
 
 # Scenario 1: both lines connect and carry packets over their own interfaces.
@@ -350,66 +329,78 @@ echo "ok: both lines carried 20/20 packets on their own interfaces (line1 +$((tx
 
 ids_first=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["body"]["lines"]; print(",".join(x["id"] for x in d))' "$(last_post)")
 
-# Scenario 2a: continuous traffic across route loss and return WITH host unreachable fallback -> 0 on default iface.
-start_egress_capture 2.5
-start_continuous_cell_b 1200 0.001
-sleep 0.25
-docker exec "$name-net" ip route del default via "$line2_net.254" dev "$line2_dev" table 102
-wait_for_states waits ""
-[ "$(relay_pids | wc -l)" -eq 1 ] || fail "expected 1 relay when line2 has no route"
-for _ in $(seq 30); do
-  docker exec "$name-net" test -e /tmp/cap-result.json && break
-  sleep 0.1
-done
-cap_with=$(docker exec "$name-net" cat /tmp/cap-result.json)
-read -r on_line2 on_def <<< "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get(sys.argv[2],0), d.get(sys.argv[3],0))' "$cap_with" "$line2_dev" "$lan_dev")"
-[ "$on_line2" -gt 0 ] || fail "expected traffic on $line2_dev before loss, got: $cap_with"
-[ "$on_def" -eq 0 ] || fail "default interface $lan_dev carried $on_def packets despite host unreachable fallback: $cap_with"
-send_via_tun cell-a 10
-docker exec "$name-net" ip route replace default via "$line2_net.254" dev "$line2_dev" table 102
-wait_for_states waits waits
-wait_for_tun cell-b
-send_via_tun cell-b 10
-echo "ok: with host fallback, continuous route loss sent $on_line2 on $line2_dev and 0 on $lan_dev, then recovered"
-
-# Scenario 2b: continuous traffic across route loss WITHOUT host fallback -> honest short transition remainder, 0 after pause.
+# Scenario 2: count actual egress before route deletion through the first ten recovered echoes.
+check_route_loss() {
+  local fallback=$1 capture
+  docker exec "$name-net" rm -f /tmp/cap-ready /tmp/cap-stop
+  docker exec "$name-net" python3 -c "
+import collections, os, socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+s.settimeout(0.1)
+src = socket.inet_aton('$line2_net.10')
+dst = socket.inet_aton('$wan_net.2')
+out = collections.Counter()
+recovered = 0
+end = time.monotonic() + 60
+open('/tmp/cap-ready', 'w').close()
+while not os.path.exists('/tmp/cap-stop'):
+    assert time.monotonic() < end, 'capture timed out'
+    try:
+        pkt, info = s.recvfrom(2048)
+    except socket.timeout:
+        continue
+    if info[2] != 4 or len(pkt) < 42 or pkt[23] != 17 or pkt[26:30] != src or pkt[30:34] != dst:
+        continue
+    if int.from_bytes(pkt[36:38], 'big') == 5000:
+        out[info[0]] += 1
+        if info[0] == '$line2_raw' and pkt[42:].startswith(b'cell-b:'):
+            recovered += 1
+print('fallback=$fallback egress:', dict(out), 'recovered:', recovered)
+assert out['$line2_raw'] > recovered and recovered == 10, 'missing initial or recovered traffic'
+assert '$fallback' == 'off' or not out['$lan_dev'], 'traffic escaped via default'
+" &
+  capture=$!
+  for _ in {1..30}; do
+    docker exec "$name-net" test -e /tmp/cap-ready && break
+    sleep 0.1
+  done
+  docker exec "$name-net" test -e /tmp/cap-ready || fail "egress capture did not start"
+  start_continuous_cell_b 1200 0.001
+  sleep 0.25
+  docker exec "$name-net" ip route del default via "$line2_net.254" dev "$line2_dev" table 102
+  wait "$sender"
+  wait_for_states waits ""
+  [ "$(relay_pids | wc -l)" -eq 1 ] || fail "expected one relay during route loss"
+  send_via_tun cell-a 10
+  docker exec "$name-net" ip route replace default via "$line2_net.254" dev "$line2_dev" table 102
+  wait_for_states waits waits
+  wait_for_tun cell-b
+  send_via_tun cell-b 10
+  docker exec "$name-net" touch /tmp/cap-stop
+  wait "$capture"
+}
+check_route_loss on
 docker exec "$name-net" ip route del unreachable default metric 1000 table 102
-start_egress_capture 2.5
-start_continuous_cell_b 1200 0.001
-sleep 0.25
-docker exec "$name-net" ip route del default via "$line2_net.254" dev "$line2_dev" table 102
-wait_for_states waits ""
-[ "$(relay_pids | wc -l)" -eq 1 ] || fail "expected 1 relay when line2 has no route (no fallback)"
-for _ in $(seq 30); do
-  docker exec "$name-net" test -e /tmp/cap-result.json && break
-  sleep 0.1
-done
-cap_without=$(docker exec "$name-net" cat /tmp/cap-result.json)
-read -r nofb_line2 nofb_def <<< "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get(sys.argv[2],0), d.get(sys.argv[3],0))' "$cap_without" "$line2_dev" "$lan_dev")"
-[ "$nofb_line2" -gt 0 ] || fail "expected traffic on $line2_dev before loss (no fallback), got: $cap_without"
-# Once paused, 0 further packets leave via default while cell-a runs.
-r2_paused=$(recv_count "$line2_net.10")
-send_via_tun cell-a 10
-[ "$(recv_count "$line2_net.10")" -eq "$r2_paused" ] || fail "line2 kept sending after pause"
-docker exec "$name-net" /bin/bash -c "ip route replace default via $line2_net.254 dev $line2_dev table 102 && ip route replace unreachable default metric 1000 table 102"
-wait_for_states waits waits
-wait_for_tun cell-b
-send_via_tun cell-b 10
-echo "ok: without host fallback, cell-b paused after $nofb_def transition packet(s) on $lan_dev ($nofb_line2 on $line2_dev), 0 after pause"
-
-# Scenario 3a: 50 ms rule flap during active traffic -> cell-b restarts once and recovers, cell-a untouched.
+check_route_loss off
 pid_a_before=$(relay_pid_for cell-a)
 pid_b_before=$(relay_pid_for cell-b)
+[ -n "$pid_a_before" ] && [ -n "$pid_b_before" ] || fail "missing relay before fallback restoration"
+docker exec "$name-net" ip route replace unreachable default metric 1000 table 102
+sleep 0.5
+[ "$(relay_pid_for cell-b)" = "$pid_b_before" ] || fail "restoring a lower-priority fallback restarted cell-b"
+
+# Scenario 3a: 50 ms rule flap during active traffic -> cell-b recovers, cell-a untouched.
 start_continuous_cell_b 400 0.002
 sleep 0.15
 docker exec "$name-net" sh -ec "ip rule add pref 80 from $line2_net.10 unreachable; sleep 0.05; ip rule del pref 80"
+wait "$sender"
 for _ in $(seq 30); do
   pid_b_now=$(relay_pid_for cell-b)
   [ -n "$pid_b_now" ] && [ "$pid_b_now" != "$pid_b_before" ] && break
   sleep 0.2
 done
 [ "$(relay_pid_for cell-a)" = "$pid_a_before" ] || fail "50 ms flap on cell-b restarted cell-a"
-[ "$(relay_pid_for cell-b)" != "$pid_b_before" ] || fail "50 ms flap on cell-b did not restart cell-b"
+[ -n "$pid_b_now" ] && [ "$pid_b_now" != "$pid_b_before" ] || fail "50 ms flap on cell-b did not restart cell-b"
 wait_for_states waits waits
 wait_for_tun cell-b
 send_via_tun cell-a 5
@@ -417,42 +408,75 @@ send_via_tun cell-b 5
 echo "ok: 50 ms rule flap restarted only cell-b ($pid_b_before -> $(relay_pid_for cell-b)) and both lines carry traffic"
 
 # Scenario 3b: 220 ms rule flap hitting the very first packet of a fresh relay -> cell-b recovers and carries traffic.
-docker exec "$name-phone" pkill -x moblink-streame || true
+docker exec "$name-phone" pkill -x moblink-streame
 sleep 0.4
 docker exec -d "$name-phone" moblink-streamer --name phone --id phone --password smoke-pw-1 \
   --no-log-timestamps --websocket-server-port 7777 --destination-address "$wan_net.2" --destination-port 5000
 wait_for_states waits waits
 wait_for_tun cell-a
 wait_for_tun cell-b
+pid_a_fresh=$(relay_pid_for cell-a)
 pid_b_fresh=$(relay_pid_for cell-b)
+[ -n "$pid_a_fresh" ] && [ -n "$pid_b_fresh" ] || fail "missing relay before first packet"
 tun_b_ip=$(docker exec "$name-phone" python3 -c "
 import subprocess
 print(next(l.split()[3].split('/')[0] for l in subprocess.check_output(['ip', '-4', '-o', 'addr'], text=True).splitlines() if '-cell-b ' in l))
 ")
-docker exec "$name-net" sh -ec "ip rule add pref 80 from $line2_net.10 unreachable; sleep 0.22; ip rule del pref 80" &
-rule_job=$!
-sleep 0.035
+# Hold only the supervisor. The relay must receive the marked packet while its policy rejects the destination.
+supervisor=$(docker exec "$name-lend" pgrep -P 1 -x python3)
+docker exec "$name-lend" kill -STOP "$supervisor"
 docker exec "$name-phone" python3 -c "
 import socket
+trigger = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+trigger.bind(('$lan_net.2', 5001))
+trigger.settimeout(5)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-try:
-    s.bind(('$tun_b_ip', 0))
-    s.sendto(b'firstpkt', ('$wan_net.2', 5000))
-except OSError:
-    pass
+s.bind(('$tun_b_ip', 0))
+open('/tmp/armed', 'w').close()
+trigger.recv(1)
+sent = s.sendto(b'firstpkt', ('$wan_net.2', 5000))
+assert sent == 8
+" &
+first_sender=$!
+for _ in {1..30}; do
+  docker exec "$name-phone" test -e /tmp/armed && break
+  sleep 0.05
+done
+docker exec "$name-phone" test -e /tmp/armed || fail "first sender did not start"
+docker exec "$name-net" python3 -c "
+import socket, subprocess, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+s.bind(('$lan_dev', 0))
+trigger = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+rule = ['pref', '80', 'from', '$line2_net.10', 'unreachable']
+subprocess.run(['ip', 'rule', 'add', *rule], check=True)
+start = time.monotonic()
+trigger.sendto(b'x', ('$lan_net.2', 5001))
+while True:
+    s.settimeout(max(0.001, start + 0.22 - time.monotonic()))
+    pkt = s.recv(2048)
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.22, 'missing marker during loss'
+    if pkt[23] == 17 and pkt[26:30] == socket.inet_aton('$lan_net.2') and b'firstpkt' in pkt[42:]:
+        print('first packet observed during loss at %.3f ms' % (elapsed * 1000))
+        break
+time.sleep(max(0, start + 0.22 - time.monotonic()))
+subprocess.run(['ip', 'rule', 'del', *rule], check=True)
 "
-wait "$rule_job"
+wait "$first_sender"
+docker exec "$name-lend" kill -CONT "$supervisor"
 for _ in $(seq 30); do
   pid_b_now=$(relay_pid_for cell-b)
   [ -n "$pid_b_now" ] && [ "$pid_b_now" != "$pid_b_fresh" ] && break
   sleep 0.2
 done
-[ "$(relay_pid_for cell-b)" != "$pid_b_fresh" ] || fail "220 ms first-packet flap did not restart cell-b"
+[ -n "$pid_b_now" ] && [ "$pid_b_now" != "$pid_b_fresh" ] || fail "220 ms first-packet flap did not restart cell-b"
+[ "$(relay_pid_for cell-a)" = "$pid_a_fresh" ] || fail "first-packet flap restarted cell-a"
 wait_for_states waits waits
 wait_for_tun cell-b
 send_via_tun cell-a 5
 send_via_tun cell-b 5
-echo "ok: 220 ms first-packet flap recovered cell-b cleanly"
+echo "ok: 220 ms first-packet flap restarted only cell-b ($pid_b_fresh -> $pid_b_now), both lines echoed 5/5"
 
 # Scenario 3c: carrier loss while administratively UP (veth peer down/up) -> pauses and recovers.
 pid_a_car=$(relay_pid_for cell-a)
@@ -470,7 +494,7 @@ pid_a_churn=$(relay_pid_for cell-a)
 pid_b_churn=$(relay_pid_for cell-b)
 docker network create --internal "$name-churn" > /dev/null
 docker run -d --name "$name-churn" --network "$name-churn" --entrypoint sleep "$image" 30 > /dev/null
-docker exec "$name-net" /bin/bash -c "
+docker exec "$name-net" /bin/bash -ec "
 ip link add dummy9 type dummy
 ip link set dummy9 up
 ip addr add 10.250.9.10/24 dev dummy9
@@ -478,13 +502,17 @@ ip addr replace 10.250.9.10/24 dev dummy9
 ip addr del 10.250.9.10/24 dev dummy9
 ip addr add 10.250.9.11/24 dev dummy9
 ip link del dummy9
+for i in 1 2 3 4; do
+  ip route add 198.51.100.\$i/32 dev $line2_dev table 199
+  sleep 0.45
+done
 "
 docker rm -f "$name-churn" > /dev/null
 docker network rm "$name-churn" > /dev/null
 sleep 2
 [ "$(relay_pid_for cell-a)" = "$pid_a_churn" ] || fail "unrelated churn restarted cell-a"
 [ "$(relay_pid_for cell-b)" = "$pid_b_churn" ] || fail "unrelated churn restarted cell-b"
-echo "ok: unrelated container start/stop and address renewal caused 0 restarts"
+echo "ok: unrelated container, address and same-device route changes caused 0 restarts"
 
 # Scenario 3e: line2 address disappears and returns -> recovers and forwards traffic.
 docker exec "$name-net" ip addr del "$line2_net.10/24" dev "$line2_dev"
@@ -508,12 +536,15 @@ sleep 6
 set_stub "{\"status\":200,\"hang\":false,\"short_by\":0,\"body\":{\"to\":[{\"id\":\"$stream_id\",\"name\":\"Cam 1\",\"urls\":[\"unavailable\"],\"password\":\"smoke-pw-1\"}]}}"
 sleep 6
 [ "$pids_before" = "$(relay_pids)" ] || fail "relays changed on malformed URL"
+set_stub "{\"status\":200,\"body\":{\"to\":[{\"id\":\"$stream_id\",\"urls\":[\"ws://$lan_net.2:7778\",\"ws://[::1\"],\"password\":\"smoke-pw-2\"}]}}"
+sleep 6
+[ "$pids_before" = "$(relay_pids)" ] || fail "relays changed on malformed alternate URL"
 send_via_tun cell-a 10
 send_via_tun cell-b 10
 echo "ok: server 503, truncated body and malformed URL kept running relays intact"
 
 # Scenario 5: new port and password with a silent TCP listener as URL 1 -> rotates to working URL 2.
-docker exec "$name-phone" pkill -x moblink-streame || true
+docker exec "$name-phone" pkill -x moblink-streame
 sleep 0.4
 docker exec -d "$name-phone" python3 -c '
 import socket, time

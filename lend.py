@@ -76,6 +76,7 @@ IFA_ADDRESS = 1
 IFA_LOCAL = 2
 RTA_DST = 1
 RTA_OIF = 4
+RTA_PRIORITY = 6
 RTA_TABLE = 15
 FRA_SRC = 2
 FRA_IIFNAME = 3
@@ -143,12 +144,21 @@ class Settings:
     state_dir: str
 
 
+@dataclass(frozen=True)
+class Route:
+    device: str | None = None
+    table: int | None = None
+    gateway: str | None = None
+    prefixlen: int = field(default=0, compare=False)
+    metric: int = field(default=0, compare=False)
+
+
 @dataclass
 class LineStatus:
     ready: bool = False
     device: str | None = None
     ifindex: int | None = None
-    table: int | None = None
+    routes: dict[str, Route] = field(default_factory=dict)
     reason: str = "missing"
     generation: int = 0
     dirty: bool = False
@@ -188,6 +198,19 @@ class NetlinkEvent:
     ifindex: int | None = None
     table: int | None = None
     prefix: ipaddress.IPv4Network | None = None
+    loss: bool = True
+    destination: ipaddress.IPv4Network | None = None
+    metric: int = 0
+
+    def affects(self, route: Route | None) -> bool:
+        if route is None or self.table is None or route.table is None:
+            return True
+        if self.table != route.table:
+            return False
+        if self.prefix is None:
+            return True
+        # A less specific route or a backup with a higher metric cannot displace the selected route.
+        return (self.prefix.prefixlen, -self.metric) >= (route.prefixlen, -route.metric)
 
 
 def say(message: str) -> None:
@@ -246,14 +269,13 @@ def validate_server_ws_url(raw: str) -> str | None:
         raise ProtocolError("invalid-answer")
     if not is_utf8_encodable(raw):
         raise ProtocolError("invalid-answer")
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
-        raise ProtocolError("invalid-answer")
     try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname
         port = parsed.port
     except ValueError as err:
         raise ProtocolError("invalid-answer") from err
-    if port is None or not (1 <= port <= 65535):
+    if parsed.scheme not in ("ws", "wss") or not host or not port:
         raise ProtocolError("invalid-answer")
     return parse_private_ws_url(raw)
 
@@ -600,156 +622,155 @@ def parse_server_response(raw_bytes: bytes) -> tuple[tuple[StreamSpec, ...], fro
     return tuple(streams), frozenset(skipped_ids)
 
 
-def _close_conn(conn: http.client.HTTPConnection) -> None:
-    with contextlib.suppress(OSError):
-        sock = conn.sock
-        if sock is not None:
-            sock.shutdown(socket.SHUT_RDWR)
-    with contextlib.suppress(OSError):
+def _read_line(fp: IO[bytes]) -> bytes:
+    line = fp.readline(MAX_RESPONSE_BYTES + 1)
+    if not line.endswith(b"\r\n") or b"\r" in line[:-2] or b"\x00" in line:
+        raise ProtocolError("incomplete")
+    return line[:-2]
+
+
+def _read_headers(fp: IO[bytes]) -> dict[bytes, bytes]:
+    headers: dict[bytes, bytes] = {}
+    remaining = MAX_RESPONSE_BYTES
+    while line := _read_line(fp):
+        remaining -= len(line) + 2
+        key, sep, value = line.partition(b":")
+        key = key.lower()
+        if remaining < 0 or not sep or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9a-z-]+", key):
+            raise ProtocolError("invalid-headers")
+        if key in (b"content-length", b"transfer-encoding") and key in headers:
+            raise ProtocolError("invalid-headers")
+        headers[key] = value.strip()
+    return headers
+
+
+def _read_response(fp: IO[bytes]) -> tuple[int, bytes]:
+    # Require explicit framing. EOF alone cannot distinguish a complete snapshot from a cut one.
+    match = re.fullmatch(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?", _read_line(fp))
+    if not match:
+        raise ProtocolError("http")
+    status = int(match[1])
+    headers = _read_headers(fp)
+    if status not in (200, 401, 403):
+        return status, b""
+    length = headers.get(b"content-length")
+    encoding = headers.get(b"transfer-encoding")
+    if encoding is None:
+        if length is None or not length.isdigit():
+            raise ProtocolError("invalid-headers")
+        n = int(length) if len(length) <= 10 else MAX_RESPONSE_BYTES + 1
+        if n > MAX_RESPONSE_BYTES:
+            raise ProtocolError("oversized")
+        body = fp.read(n)
+        if len(body) != n:
+            raise ProtocolError("incomplete")
+        return status, body
+    if length is not None or encoding.lower() != b"chunked":
+        raise ProtocolError("invalid-headers")
+    return status, _read_chunks(fp)
+
+
+def _read_chunks(fp: IO[bytes]) -> bytes:
+    chunks = bytearray()
+    while True:
+        size = _read_line(fp).partition(b";")[0]
+        if not re.fullmatch(rb"[0-9a-fA-F]+", size):
+            raise ProtocolError("invalid-chunk")
+        n = int(size, 16)
+        if not n:
+            trailers = _read_headers(fp)  # Require the final blank line even without trailers.
+            if b"content-length" in trailers or b"transfer-encoding" in trailers:
+                raise ProtocolError("invalid-headers")
+            return bytes(chunks)
+        if n > MAX_RESPONSE_BYTES - len(chunks):
+            raise ProtocolError("oversized")
+        chunks.extend(fp.read(n))
+        if fp.read(2) != b"\r\n":
+            raise ProtocolError("incomplete")
+
+
+def _post_once() -> None:
+    # Input travels over a pipe so the token never appears in the command line.
+    config, payload = json.load(sys.stdin)
+    target = ServerTarget(**config)
+    connect = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    conn = connect(target.host, target.port)
+    headers = {
+        "Authorization": f"Bearer {target.token}",
+        "Content-Type": "application/json",
+        "User-Agent": "stream-forwarder-lend",
+        "Connection": "close",
+    }
+    try:
+        conn.request("POST", target.path_query, body=json.dumps(payload, separators=(",", ":")), headers=headers)
+        if conn.sock is None:
+            raise OSError
+        with conn.sock.makefile("rb") as fp:
+            status, body = _read_response(fp)
+        sys.stdout.buffer.write(f"{status}\n".encode() + body)
+    except ProtocolError as err:
+        print(err)
+    except ssl.SSLError:
+        print("tls")
+    except socket.gaierror:
+        print("dns")
+    except (OSError, http.client.HTTPException):
+        print("network")
+    finally:
         conn.close()
 
 
 class ServerClient:
-    """Strict, no-redirect, hard-deadline and bounded-size HTTP/HTTPS client."""
+    """One disposable process bounds even blocking DNS resolution and TLS setup."""
 
     def __init__(self, target: ServerTarget, timeout: float = HTTP_TIMEOUT_S) -> None:
         self.target = target
         self.timeout = timeout
         self._lock = threading.Lock()
         self._aborted = False
-        self._active: tuple[list[http.client.HTTPConnection | None], threading.Event, threading.Event] | None = None
-        self._ssl_ctx = ssl.create_default_context() if target.scheme == "https" else None
+        self._active: subprocess.Popen[bytes] | None = None
 
     def abort(self) -> None:
         with self._lock:
             self._aborted = True
-            active = self._active
-        if active is not None:
-            conn_box, cancelled, done = active
-            cancelled.set()
-            with self._lock:
-                conn = conn_box[0]
-            if conn is not None:
-                _close_conn(conn)
-            done.set()
-
-    def _read_bounded_body(
-        self,
-        conn: http.client.HTTPConnection,
-        response: http.client.HTTPResponse,
-        deadline: float,
-        cancelled: threading.Event,
-    ) -> bytes:
-        raw_cl = response.getheader("Content-Length")
-        if raw_cl is not None:
-            try:
-                content_length = int(raw_cl.strip())
-            except ValueError as err:
-                raise ProtocolError("invalid-headers") from err
-            if content_length < 0 or content_length > MAX_RESPONSE_BYTES:
-                raise ProtocolError("oversized")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            if cancelled.is_set():
-                raise TimeoutError("request cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("request timed out")
-            if conn.sock is not None:
-                conn.sock.settimeout(remaining)
-            try:
-                chunk = response.read1(4096)
-            except http.client.IncompleteRead as err:
-                raise ProtocolError("incomplete") from err
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_RESPONSE_BYTES:
-                raise ProtocolError("oversized")
-            chunks.append(chunk)
-        if (response.length is not None and response.length > 0) or (response.chunked and not response.isclosed()):
-            raise ProtocolError("incomplete")
-        return b"".join(chunks)
-
-    def _open_conn(self, timeout: float) -> http.client.HTTPConnection:
-        if self.target.scheme == "https":
-            return http.client.HTTPSConnection(
-                self.target.host, self.target.port, timeout=timeout, context=self._ssl_ctx
-            )
-        return http.client.HTTPConnection(self.target.host, self.target.port, timeout=timeout)
-
-    def _run_post(
-        self,
-        body: bytes,
-        deadline: float,
-        conn_box: list[http.client.HTTPConnection | None],
-        cancelled: threading.Event,
-    ) -> tuple[int, bytes]:
-        conn = self._open_conn(max(0.01, deadline - time.monotonic()))
-        with self._lock:
-            conn_box[0] = conn
-        try:
-            if cancelled.is_set():
-                raise TimeoutError("request cancelled")
-            headers = {
-                "Authorization": f"Bearer {self.target.token}",
-                "Content-Type": "application/json",
-                "User-Agent": "stream-forwarder-lend",
-                "Connection": "close",
-            }
-            conn.request("POST", self.target.path_query, body=body, headers=headers)
-            response = conn.getresponse()
-            if response.status != 200:
-                return response.status, b""
-            return response.status, self._read_bounded_body(conn, response, deadline, cancelled)
-        finally:
-            with self._lock:
-                conn_box[0] = None
-            _close_conn(conn)
+            if self._active is not None:
+                self._active.kill()
+                self._active.wait()
 
     def post(self, payload: dict[str, Any]) -> tuple[int, bytes]:
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         deadline = time.monotonic() + self.timeout
-        conn_box: list[http.client.HTTPConnection | None] = [None]
-        cancelled = threading.Event()
-        done = threading.Event()
-        result: list[tuple[int, bytes]] = []
-        error: list[BaseException] = []
-
+        request = json.dumps((dataclasses.asdict(self.target), payload)).encode()
         with self._lock:
-            if self._aborted:
-                raise OSError("aborted")
-            self._active = (conn_box, cancelled, done)
-
-        def worker() -> None:
-            try:
-                result.append(self._run_post(body, deadline, conn_box, cancelled))
-            except BaseException as err:
-                error.append(err)
-            finally:
-                done.set()
-
-        threading.Thread(target=worker, daemon=True).start()
+            if self._aborted or self._active is not None:
+                raise OSError("unavailable")
+            proc = subprocess.Popen(  # noqa: S603
+                [sys.executable, __file__, "--post"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            self._active = proc
         try:
-            finished = done.wait(timeout=max(0.0, deadline - time.monotonic()))
-            if not finished or cancelled.is_set():
-                cancelled.set()
-                with self._lock:
-                    conn = conn_box[0]
-                    aborted = self._aborted
-                if conn is not None:
-                    _close_conn(conn)
-                if aborted:
-                    raise OSError("aborted")
-                raise TimeoutError("request timed out")
-            if error:
-                raise error[0]
-            return result[0]
+            try:
+                output, _ = proc.communicate(request, timeout=deadline - time.monotonic())
+            except subprocess.TimeoutExpired as err:
+                proc.kill()
+                proc.communicate()
+                raise TimeoutError from err
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            if proc.returncode:
+                raise OSError("request failed")
+            status, _, body = output.partition(b"\n")
+            if not status.isdigit():
+                raise ProtocolError(status.decode("ascii"))
+            return int(status), body
         finally:
             with self._lock:
-                if self._active is not None and self._active[2] is done:
-                    self._active = None
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                self._active = None
 
 
 def _tcp_accepts(url: str, timeout: float) -> bool:
@@ -836,7 +857,7 @@ def _parse_addr_event(nlmsg_type: int, payload: bytes) -> list[NetlinkEvent]:
     return [NetlinkEvent(kind, address=addr, ifindex=ifa_index) for addr in addrs]
 
 
-def _parse_route_event(payload: bytes) -> list[NetlinkEvent]:
+def _parse_route_event(nlmsg_type: int, payload: bytes) -> list[NetlinkEvent]:
     if len(payload) < 12:
         return []
     family, dst_len, _src_len, _tos, rtm_table, _proto, _scope, rtm_type, rtm_flags = struct.unpack_from(
@@ -854,13 +875,17 @@ def _parse_route_event(payload: bytes) -> list[NetlinkEvent]:
         prefix = ipaddress.IPv4Network("0.0.0.0/0")
     elif dst_len <= 32 and len(attrs.get(RTA_DST, b"")) >= 4:
         prefix = ipaddress.IPv4Network((socket.inet_ntoa(attrs[RTA_DST][:4]), dst_len), strict=False)
-    return [NetlinkEvent("route", ifindex=oif, table=table, prefix=prefix)]
+    adding = nlmsg_type == RTM_NEWROUTE
+    loss = (not adding or oif is None) if rtm_type == RTN_UNICAST else adding
+    priority = attrs.get(RTA_PRIORITY, b"")
+    metric = struct.unpack_from("=I", priority)[0] if len(priority) >= 4 else 0
+    return [NetlinkEvent("route", ifindex=oif, table=table or None, prefix=prefix, loss=loss, metric=metric)]
 
 
 def _parse_rule_event(payload: bytes) -> list[NetlinkEvent]:
     if len(payload) < 12:
         return []
-    family, _dst_len, src_len, _tos, rtm_table, _r1, _r2, _action, _flags = struct.unpack_from("=BBBBBBBBI", payload, 0)
+    family, dst_len, src_len, _tos, rtm_table, _r1, _r2, _action, _flags = struct.unpack_from("=BBBBBBBBI", payload, 0)
     if family != socket.AF_INET:
         return []
     attrs = _parse_rtattrs(payload, 12)
@@ -875,7 +900,10 @@ def _parse_rule_event(payload: bytes) -> list[NetlinkEvent]:
         prefix = ipaddress.IPv4Network("0.0.0.0/0")
     elif src_len <= 32 and len(attrs.get(FRA_SRC, b"")) >= 4:
         prefix = ipaddress.IPv4Network((socket.inet_ntoa(attrs[FRA_SRC][:4]), src_len), strict=False)
-    return [NetlinkEvent("rule", table=table, prefix=prefix)]
+    destination = None
+    if 0 < dst_len <= 32 and len(attrs.get(RTA_DST, b"")) >= 4:
+        destination = ipaddress.IPv4Network((socket.inet_ntoa(attrs[RTA_DST][:4]), dst_len), strict=False)
+    return [NetlinkEvent("rule", table=table, prefix=prefix, destination=destination)]
 
 
 def parse_netlink_events(data: bytes) -> list[NetlinkEvent]:
@@ -895,7 +923,7 @@ def parse_netlink_events(data: bytes) -> list[NetlinkEvent]:
             down = nlmsg_type == RTM_DELLINK or not (ifi_flags & IFF_UP) or not (ifi_flags & IFF_LOWER_UP)
             events.append(NetlinkEvent("link_down" if down else "link_up", ifindex=ifi_index))
         elif nlmsg_type in (RTM_NEWROUTE, RTM_DELROUTE):
-            events.extend(_parse_route_event(payload))
+            events.extend(_parse_route_event(nlmsg_type, payload))
         elif nlmsg_type in (RTM_NEWRULE, RTM_DELRULE):
             events.extend(_parse_rule_event(payload))
         offset += (nlmsg_len + 3) & ~3
@@ -964,18 +992,26 @@ class NetworkProbe:
                     ifindexes[dev] = ifindex
         return addrs, ifindexes
 
-    def route_info(self, source_ip: str, dest_ip: str | None = None) -> tuple[str | None, int | None]:
-        """Return (outgoing_device, table_id) for (source_ip -> dest_ip), or (None, None) if unreachable."""
-        data = self._run_ip_json(["-N", "route", "get", dest_ip or self.probe_dst, "from", source_ip])
-        if not data or not isinstance(data[0], dict):
-            return None, None
-        dev = data[0].get("dev")
-        if not isinstance(dev, str):
-            return None, None
-        return dev, _parse_table_id(data[0].get("table"))
-
-    def route_device(self, source_ip: str, dest_ip: str | None = None) -> str | None:
-        return self.route_info(source_ip, dest_ip)[0]
+    def route_info(self, source_ip: str, dest_ip: str) -> Route:
+        # fibmatch includes the prefix and metric. Ask for the resolved device on multipath routes.
+        query = [dest_ip, "from", source_ip]
+        data = self._run_ip_json(["-N", "route", "get", "fibmatch", *query])
+        if not data:
+            return Route()
+        route = data[0]
+        dst = route.get("dst", "default")
+        prefixlen = 0 if dst == "default" else ipaddress.IPv4Network(dst, strict=False).prefixlen
+        if "dev" not in route:
+            data = self._run_ip_json(["-N", "route", "get", *query])
+            if not data:
+                return Route()
+        return Route(
+            data[0].get("dev"),
+            _parse_table_id(route.get("table")),
+            data[0].get("gateway"),
+            prefixlen,
+            route.get("metric", 0),
+        )
 
     def rules(self) -> list[dict[str, Any]] | None:
         return self._run_ip_json(["rule", "list"])
@@ -1140,8 +1176,6 @@ class Supervisor:
 
     def request_stop(self) -> None:
         self.stop_requested = True
-        if self.client is not None:
-            self.client.abort()
         self.wake()
 
     def _drain_wake(self) -> None:
@@ -1178,35 +1212,28 @@ class Supervisor:
             refresh = bool(hit)
         elif ev.kind == "link_up":
             refresh = any(not st.ready for st in self.line_status.values())
-        elif ev.kind == "route":
+        elif ev.kind in ("route", "rule"):
             hit, refresh = self._route_affected_lines(ev)
-        elif ev.kind == "rule":
-            hit, refresh = self._rule_affected_lines(ev)
         return hit, refresh
 
     def _route_affected_lines(self, ev: NetlinkEvent) -> tuple[list[str], bool]:
-        targets = [ipaddress.IPv4Address(self.net_probe.probe_dst)]
-        targets.extend(ipaddress.IPv4Address(dest) for dest in self.observed_dests.values())
-        prefix_relevant = ev.prefix is None or ev.prefix.prefixlen == 0 or any(t in ev.prefix for t in targets)
-        hit: list[str] = []
-        refresh = False
-        for line in self.lines:
-            st = self.line_status[line.address]
-            if ev.ifindex is not None and st.ifindex is not None and ev.ifindex == st.ifindex:
-                hit.append(line.address)
-                refresh = True
-            elif prefix_relevant and (st.table is None or ev.table == st.table):
-                if st.ready:
-                    hit.append(line.address)
-                refresh = True
-        return hit, refresh
-
-    def _rule_affected_lines(self, ev: NetlinkEvent) -> tuple[list[str], bool]:
-        hit: list[str] = []
-        for line in self.lines:
-            if ev.prefix is None or ev.prefix.prefixlen == 0 or ipaddress.IPv4Address(line.address) in ev.prefix:
-                hit.append(line.address)
-        return hit, bool(hit)
+        # An output interface alone says nothing about which policy lookup used this route.
+        # Recheck possible additions too, but keep evidence of a transient loss across a burst.
+        targets = {self.net_probe.probe_dst, *self.observed_dests.values()}
+        prefix = ev.destination if ev.kind == "rule" else ev.prefix
+        matching = [ip for ip in targets if prefix is None or ipaddress.IPv4Address(ip) in prefix]
+        if not matching:
+            return [], False
+        if ev.kind == "rule":
+            hit = [a for a in self.line_status if ev.prefix is None or ipaddress.IPv4Address(a) in ev.prefix]
+            return hit, bool(hit)
+        hit = []
+        for addr, st in self.line_status.items():
+            if not st.ready or (not ev.loss and ev.ifindex in (None, st.ifindex)):
+                continue
+            if any(ev.affects(st.routes.get(ip)) for ip in matching):
+                hit.append(addr)
+        return hit, True
 
     def _apply_netlink_events(self, events: list[NetlinkEvent], now: float) -> None:
         for ev in events:
@@ -1236,41 +1263,48 @@ class Supervisor:
         addrs, ifindexes = self.net_probe.up_ipv4_addresses()
         for line in self.lines:
             st = self.line_status[line.address]
-            was_ready, prev_dev, prev_reason = st.ready, st.device, st.reason
-            had_bounce = st.dirty
-            st.dirty = False
+            was_ready, prev_reason = st.ready, st.reason
+            previous, st.routes = st.routes, {}
+            had_bounce, st.dirty = st.dirty, False
             dev = addrs.get(line.address)
             if dev is None:
-                st.ready, st.device, st.ifindex, st.table, st.reason = False, None, None, None, "missing"
+                st.ready, st.device, st.ifindex, st.reason = False, None, None, "missing"
                 if was_ready or prev_reason != "missing":
                     st.generation += 1
                     say(f"line {line.name} ({line.address}) is down, waiting for its address or carrier")
                 continue
             ifindex = ifindexes.get(dev)
-            route_dev, table_id = self.net_probe.route_info(line.address)
-            if route_dev != dev:
-                st.ready, st.device, st.ifindex, st.table, st.reason = False, dev, ifindex, None, "no-route"
+            probe = self.net_probe.probe_dst
+            st.routes[probe] = self.net_probe.route_info(line.address, probe)
+            if st.routes[probe].device != dev:
+                st.ready, st.device, st.ifindex, st.reason = False, dev, ifindex, "no-route"
                 if was_ready or prev_reason != "no-route":
                     st.generation += 1
                     say(f"line {line.name} ({line.address}) has no route of its own, pausing")
                 continue
-            changed_dev = prev_dev is not None and prev_dev != dev
-            if changed_dev or (was_ready and had_bounce):
-                st.generation += 1
-                if had_bounce and not changed_dev and any(a == line.address for a, _ in self.relays):
-                    say(f"line {line.name} ({line.address}) network changed, restarting")
-            st.ready, st.device, st.ifindex, st.table, st.reason = True, dev, ifindex, table_id, "ready"
+            changed_dev = (st.device, st.ifindex) != (dev, ifindex)
+            st.ready, st.device, st.ifindex, st.reason = True, dev, ifindex, "ready"
+            for stream_id, dest_ip in self.observed_dests.items():
+                self._check_destination(line, stream_id, dest_ip)
+            changed_route = any(previous[ip] != route for ip, route in st.routes.items() if ip in previous)
             if not was_ready:
                 say(f"line {line.name} ({line.address}) is ready on {dev}")
-            for stream_id, dest_ip in list(self.observed_dests.items()):
-                pair = (line.address, stream_id)
-                if self.net_probe.route_device(line.address, dest_ip) != dev:
-                    if pair not in self.blocked_pairs:
-                        say(f"line {line.name} ({line.address}) route to stream {stream_id} leaves its interface")
-                    self.blocked_pairs.add(pair)
-                elif pair in self.blocked_pairs:
-                    self.blocked_pairs.discard(pair)
-                    say(f"line {line.name} ({line.address}) route to stream {stream_id} is back on {dev}")
+            elif had_bounce or changed_dev or changed_route:
+                st.generation += 1
+                if any(a == line.address for a, _ in self.relays):
+                    say(f"line {line.name} ({line.address}) network changed, restarting")
+
+    def _check_destination(self, line: LineSpec, stream_id: str, dest_ip: str) -> None:
+        st = self.line_status[line.address]
+        st.routes[dest_ip] = self.net_probe.route_info(line.address, dest_ip)
+        pair = line.address, stream_id
+        if st.routes[dest_ip].device != st.device:
+            if pair not in self.blocked_pairs:
+                say(f"line {line.name} ({line.address}) route to stream {stream_id} leaves its interface")
+            self.blocked_pairs.add(pair)
+        elif pair in self.blocked_pairs:
+            self.blocked_pairs.remove(pair)
+            say(f"line {line.name} ({line.address}) route to stream {stream_id} is back on {st.device}")
 
     def _build_report_payload(self) -> dict[str, Any]:
         reported_lines: list[dict[str, Any]] = []
@@ -1305,12 +1339,6 @@ class Supervisor:
                 self.events.put(("poll_err", (seq, "timeout")))
             except ProtocolError as err:
                 self.events.put(("poll_err", (seq, str(err))))
-            except ssl.SSLError:
-                self.events.put(("poll_err", (seq, "tls")))
-            except socket.gaierror:
-                self.events.put(("poll_err", (seq, "dns")))
-            except http.client.HTTPException:
-                self.events.put(("poll_err", (seq, "http")))
             except OSError:
                 self.events.put(("poll_err", (seq, "network")))
             except Exception:
@@ -1319,11 +1347,6 @@ class Supervisor:
                 self.wake()
 
         threading.Thread(target=worker, daemon=True).start()
-
-    def _clear_stream_runtime(self, stream_id: str) -> None:
-        self.observed_dests.pop(stream_id, None)
-        self.blocked_pairs = {p for p in self.blocked_pairs if p[1] != stream_id}
-        self.restart_after = {k: v for k, v in self.restart_after.items() if k[1] != stream_id}
 
     def _handle_poll_result(self, kind: str, data: Any, now: float) -> None:
         seq = data[0]
@@ -1359,13 +1382,12 @@ class Supervisor:
 
         try:
             specs, skipped_ids = parse_server_response(body)
-        except ProtocolError as err:
-            self._note_server_error(f"ignoring invalid server answer ({err}), keeping current relays")
-            self.next_poll_at = max(now, base + interval)
-            return
-
-        if skipped_ids & set(self.streams):
-            self._note_server_error("ignoring invalid server answer (unusable-replacement), keeping current relays")
+            if skipped_ids.intersection(self.streams):
+                raise ProtocolError("unusable-replacement")
+            self._apply_streams(specs)
+        except Exception as err:
+            reason = str(err) if isinstance(err, ProtocolError) else "invalid-answer"
+            self._note_server_error(f"ignoring invalid server answer ({reason}), keeping current relays")
             self.next_poll_at = max(now, base + interval)
             return
 
@@ -1375,7 +1397,6 @@ class Supervisor:
         self.last_server_error = ""
         if skipped_ids:
             say(f"ignored {len(skipped_ids)} stream(s) without a private IPv4 ws:// address")
-        self._apply_streams(specs)
         self.next_poll_at = max(now, base + self.poll_interval)
 
     def _note_server_error(self, message: str) -> None:
@@ -1384,70 +1405,73 @@ class Supervisor:
             self.last_server_error = message
 
     def _apply_streams(self, specs: tuple[StreamSpec, ...]) -> None:
-        incoming = {spec.stream_id: spec for spec in specs}
-        for gone_id in list(self.streams):
-            if gone_id not in incoming:
-                say(f"stream {gone_id} ended")
-                del self.streams[gone_id]
-                self._clear_stream_runtime(gone_id)
-        for stream_id, spec in incoming.items():
-            existing = self.streams.get(stream_id)
-            if existing is None:
-                active = spec.urls[0] if len(spec.urls) == 1 else None
-                self.streams[stream_id] = StreamState(
-                    spec=spec,
-                    active_url=active,
-                    failover_backoff=self.url_reprobe_after,
-                )
-                say(f"stream {stream_id} added ({len(spec.urls)} address(es))")
+        # Prepare the whole snapshot before changing any live session or its retry state.
+        incoming: dict[str, StreamState] = {}
+        reset = set(self.streams)
+        for spec in specs:
+            sid = spec.stream_id
+            old = self.streams.get(sid)
+            if old is not None and old.spec.urls == spec.urls and old.spec.password == spec.password:
+                incoming[sid] = old
+                reset.remove(sid)
                 continue
-            url_removed = existing.active_url is not None and existing.active_url not in spec.urls
-            urls_changed = existing.spec.urls != spec.urls
-            pw_changed = existing.spec.password != spec.password
-            existing.spec = spec
-            if url_removed:
-                existing.active_url = spec.urls[0] if len(spec.urls) == 1 else None
-                existing.last_probe = 0.0
-                existing.probe_backoff = RELAY_RESTART_BACKOFF_S
-                existing.unconnected_since = None
-                existing.failover_backoff = self.url_reprobe_after
-                self._clear_stream_runtime(stream_id)
-                say(f"stream {stream_id} moved to a new address")
-            elif pw_changed:
-                existing.unconnected_since = None
-                existing.failover_backoff = self.url_reprobe_after
-                self._clear_stream_runtime(stream_id)
-                say(f"stream {stream_id} has a new password")
-            elif urls_changed:
-                existing.probe_backoff = RELAY_RESTART_BACKOFF_S
+            active = spec.urls[0] if len(spec.urls) == 1 else None
+            if old is not None and old.active_url in spec.urls:
+                active = old.active_url
+                if old.spec.password == spec.password:
+                    reset.remove(sid)
+            incoming[sid] = StreamState(spec, active, failover_backoff=self.url_reprobe_after)
+            say(f"stream {sid} {'updated' if old else 'added'} ({len(spec.urls)} address(es))")
+        for sid in reset - incoming.keys():
+            say(f"stream {sid} ended")
+        if reset:
+            self._clear_stream_runtime(reset)
+        self.streams = incoming
+
+    def _clear_stream_runtime(self, reset: set[str]) -> None:
+        destinations = {k: v for k, v in self.observed_dests.items() if k not in reset}
+        blocked = {k for k in self.blocked_pairs if k[1] not in reset}
+        retries = {k: v for k, v in self.restart_after.items() if k[1] not in reset}
+        self.observed_dests, self.blocked_pairs, self.restart_after = destinations, blocked, retries
 
     def _start_url_probe(self, stream: StreamState, candidates: tuple[str, ...], now: float) -> None:
         if stream.probing or not candidates:
             return
         stream.probing = True
         stream.last_probe = now
-        stream_id = stream.spec.stream_id
-        all_urls = stream.spec.urls
+        active = stream.active_url
+        since = stream.unconnected_since
 
         def worker() -> None:
             chosen = self.probe_fn(candidates)
-            self.events.put(("url_probe", (stream_id, all_urls, chosen)))
+            self.events.put(("url_probe", (stream, active, since, chosen)))
             self.wake()
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _handle_url_probe(self, stream_id: str, all_urls: tuple[str, ...], chosen: str | None, now: float) -> None:
-        stream = self.streams.get(stream_id)
-        if stream is None:
+    def _handle_url_probe(
+        self, stream: StreamState, active: str | None, since: float | None, chosen: str | None, now: float
+    ) -> None:
+        stream_id = stream.spec.stream_id
+        if self.streams.get(stream_id) is not stream:
             return
         stream.probing = False
-        if stream.spec.urls != all_urls:
-            return
+        if active is not None:
+            # Drain login messages that may have arrived in the same selector cycle as the result.
+            for key in self.relays:
+                if key[1] == stream_id:
+                    self._handle_relay_stderr(key)
+            if (
+                active != stream.active_url
+                or stream.unconnected_since != since
+                or not self._still_connecting(stream_id)
+            ):
+                return
         if chosen is not None and chosen != stream.active_url:
             stream.active_url = chosen
             stream.probe_backoff = RELAY_RESTART_BACKOFF_S
             stream.unconnected_since = now
-            self._clear_stream_runtime(stream_id)
+            self._clear_stream_runtime({stream_id})
             say(f"stream {stream_id} using {chosen}")
         elif stream.active_url is None:
             stream.probe_backoff = min(self.url_reprobe_max, stream.probe_backoff * 2.0)
@@ -1565,15 +1589,7 @@ class Supervisor:
             return
         dest_ip = dest_match.group(1)
         self.observed_dests[relay.stream_id] = dest_ip
-        st = self.line_status[relay.line.address]
-        pair = (relay.line.address, relay.stream_id)
-        if st.device is not None and self.net_probe.route_device(relay.line.address, dest_ip) != st.device:
-            if pair not in self.blocked_pairs:
-                say(
-                    f"line {relay.line.name} ({relay.line.address}) route to stream {relay.stream_id}"
-                    " leaves its interface"
-                )
-            self.blocked_pairs.add(pair)
+        self._check_destination(relay.line, relay.stream_id, dest_ip)
 
     def _process_relay_log(self, relay: RelayProc, line: str) -> None:
         if "Status: Connected to streamer" in line:
@@ -1598,6 +1614,12 @@ class Supervisor:
             relay.state = "connecting"
         else:
             self._check_observed_dest(relay, line)
+        if relay.state in ("waits", "password") and relay.stream_id in self.streams:
+            self.streams[relay.stream_id].unconnected_since = None
+
+    def _still_connecting(self, stream_id: str) -> bool:
+        relays = [r for (_, sid), r in self.relays.items() if sid == stream_id]
+        return bool(relays) and all(r.state == "connecting" for r in relays)
 
     def _reconcile_urls(self, now: float) -> None:
         for stream_id, stream in self.streams.items():
@@ -1609,12 +1631,9 @@ class Supervisor:
                 if now - stream.last_probe >= stream.probe_backoff:
                     self._start_url_probe(stream, urls, now)
                 continue
-            relays_for_stream = [r for (_, sid), r in self.relays.items() if sid == stream_id]
-            any_reached = any(r.state in ("waits", "password") for r in relays_for_stream)
-            if any_reached or not relays_for_stream:
+            if not self._still_connecting(stream_id):
                 stream.unconnected_since = None
-                if any_reached:
-                    stream.failover_backoff = self.url_reprobe_after
+                stream.failover_backoff = self.url_reprobe_after
                 continue
             if stream.unconnected_since is None:
                 stream.unconnected_since = now
@@ -1655,9 +1674,6 @@ class Supervisor:
         for key in to_backoff:
             self.restart_after[key] = now + RELAY_RESTART_BACKOFF_S
 
-        for key in [k for k in self.restart_after if k[1] not in self.streams]:
-            del self.restart_after[key]
-
         for line in self.lines:
             st = self.line_status[line.address]
             if not st.ready or now < st.settle_until:
@@ -1680,8 +1696,8 @@ class Supervisor:
             if kind in ("poll_ok", "poll_err"):
                 self._handle_poll_result(kind, data, now)
             elif kind == "url_probe":
-                stream_id, urls, chosen = data
-                self._handle_url_probe(stream_id, urls, chosen, now)
+                stream, active, since, chosen = data
+                self._handle_url_probe(stream, active, since, chosen, now)
 
     def _next_timeout(self, now: float) -> float:
         deadlines = [self.next_net_check_at]
@@ -1718,6 +1734,8 @@ class Supervisor:
                     elif kind == "relay":
                         self._handle_relay_stderr(payload)
         finally:
+            if self.client is not None:
+                self.client.abort()
             self._stop_all_relays()
             self.selector.close()
             if self.netlink_sock is not None:
@@ -1778,4 +1796,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ["--post"]:
+        _post_once()
+    else:
+        sys.exit(main())

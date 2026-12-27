@@ -258,15 +258,19 @@ ip rule add pref 100 from 192.0.2.10 lookup 101
 
 If the `lookup 101` rule itself can be removed while the host runs, add a lower-priority unreachable rule before `main`
 (`ip rule add pref 32000 from 192.0.2.10 unreachable`) or a host egress firewall rule that only allows `192.0.2.10` to
-leave via `eth1`. `lend check` warns when a line present on this host has no unreachable fallback before `main`. Without
-that host fallback, a short burst of in-flight packets can leave over the default route before `lend` stops the relay.
+leave via `eth1`. Without a host fallback, packets can leave over the default route before `lend` stops the relay.
+
+`lend check` can warn about a missing fallback when it can read the line's rules and a default route on another
+interface. These warnings are advisory. A successful check alone cannot confirm how the host will route packets
+during an outage.
 
 In server mode, `lend` sends a JSON POST every 5 s (measured from request start, with a 4 s total limit per request)
 with each line's ID, name and known status per stream (`connecting`, `password` or `waits`), and reads
 `{"to": [{"id": "…", "name": "…", "urls": ["ws://…"], "password": "…"}]}` (at most 4 streams, up to 4 URLs each, using
 the first answering private IPv4 `ws://` address and rotating to the next address after sustained failure to log in).
-Unreachable servers, 5xx answers, redirects, truncated bodies or malformed responses change nothing for running streams;
-HTTP 401 or 403 stops all relays and retries every 60 s.
+Use `Content-Length` or chunked transfer encoding, including for a refusal with an empty body. The client discards
+incomplete replies and invalid snapshots. A connection error, redirect or 5xx reply leaves current streams running.
+A complete HTTP 401 or 403 stops all relays and sets the retry interval to 60 s.
 
 **Limits.** Lending helps when an internet line fails, not when the Wi-Fi between the streaming device and this host
 does. All lent lines share that LAN path. A line that the device's Wi-Fi already uses brings nothing when lent as well.
