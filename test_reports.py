@@ -1,4 +1,7 @@
-"""Run with python3 -m unittest. Set STREAM_STATUS_TOOLS to the reference tools directory to validate every sample."""
+"""Run with python3 -m unittest.
+
+Set STREAM_STATUS_TOOLS to validate every sample; add STREAM_STATUS_REQUIRE=1 to fail if it is unset.
+"""
 
 import http.client
 import json
@@ -18,6 +21,8 @@ from reports import IDLE, INVALID, STALLED, UNAVAILABLE, VALID_FOR_MS, Line, Rep
 if os.environ.get("STREAM_STATUS_TOOLS"):
     sys.path.insert(0, os.environ["STREAM_STATUS_TOOLS"])
     import stream_status
+elif os.environ.get("STREAM_STATUS_REQUIRE") == "1":
+    raise RuntimeError("STREAM_STATUS_REQUIRE=1 requires STREAM_STATUS_TOOLS to point to stream-status/tools")
 else:
     stream_status = None
 
@@ -266,6 +271,9 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         pages = {file.name: json.loads(file.read_text()) for file in folder.iterdir()}
         self.assertEqual(pages["status.json"], pages["state.json"]["status"])
+        self.assertEqual(pages["state.json"]["version"], pages["status.json"]["source"]["seq"])
+        if stream_status:
+            self.assertEqual(stream_status.validate(pages["status.json"]), [])
         self.assertNotIn("endpoints", pages["descriptor.json"])
         self.assertEqual(checked(pages["status.json"], "line-3"), "fine")
         self.assertEqual(checked(pages["status.json"], "relay-2"), "fine")
@@ -335,6 +343,10 @@ class IntegrationTest(unittest.TestCase):
                 stream.page()
             documents = reports.documents(now, 1700000000 + now, False, None, stream.observed, stream.labels)
             status = documents["status.json"]
+            self.assertEqual(documents["state.json"]["status"], status)
+            self.assertEqual(documents["state.json"]["version"], status["source"]["seq"])
+            if stream_status:
+                self.assertEqual(stream_status.validate(status), [])
             if now == 10:
                 self.assertEqual(status["live"]["state"], "live")
                 self.assertEqual(finding(status, UNAVAILABLE)["subject"]["id"], "second")
@@ -723,3 +735,199 @@ class StallTrackerTest(unittest.TestCase):
             tr.step(start + 20, 1700000000 + start + 20, frozen, 31000),
             (metrics.STALL_SUSPECTED, 1700000000 + start),
         )
+
+
+class ConformanceTest(unittest.TestCase):
+    """Verify stream-status v0 conformance and component state parity across lifecycle events."""
+
+    def _assert_pages(self, pages, *, reader=None, at_ms=0, expected_seq=None, expected_boot=None):
+        status = pages["status.json"]
+        state = pages["state.json"]
+        descriptor = pages["descriptor.json"]
+        self.assertEqual(state["status"], status)
+        self.assertEqual(state["version"], status["source"]["seq"])
+        self.assertEqual(state["component"], status["source"]["id"])
+        self.assertEqual(state["boot"], status["source"]["boot"])
+        self.assertEqual(descriptor["component"], status["source"]["id"])
+        self.assertEqual(descriptor["boot"], status["source"]["boot"])
+        if expected_seq is not None:
+            self.assertEqual(status["source"]["seq"], expected_seq)
+        if expected_boot is not None:
+            self.assertEqual(status["source"]["boot"], expected_boot)
+        if stream_status:
+            self.assertEqual(stream_status.validate(status), [])
+            if reader is not None:
+                self.assertEqual(reader.receive(at_ms, status), "accepted")
+                view = reader.view(at_ms)
+                self.assertTrue(view["fresh"])
+                self.assertEqual(view["live"], status["live"]["state"])
+                self.assertEqual(view["seq"], status["source"]["seq"])
+                self.assertEqual(view["missed"], 0)
+                self.assertEqual(view["rejected"], 0)
+                self.assertEqual(view["ignored"], 0)
+        return status
+
+    def test_require_env_enforces_reference_validator(self):
+        if os.environ.get("STREAM_STATUS_REQUIRE") == "1":
+            self.assertIsNotNone(stream_status)
+        if stream_status is None:
+            return
+        invalid = {
+            "format": "stream-status",
+            "v": 0,
+            "source": {"id": "test-id", "boot": "b1", "seq": 0},
+            "generated": "2026-11-14T21:00:00Z",
+            "valid_for_ms": VALID_FOR_MS,
+            "live": {"state": "not_live", "since": "2026-11-14T21:00:00Z"},
+            "findings": [
+                {
+                    "code": UNAVAILABLE,
+                    "subject": {"kind": "link", "id": "second"},
+                    "status": "active",
+                    "severity": "warning",
+                    "since": "2026-11-14T21:00:00Z",
+                    "still_live": True,
+                }
+            ],
+            "checked": [],
+        }
+        self.assertTrue(stream_status.validate(invalid))
+
+    def test_fault_and_recovery_lifecycle_conformance(self):
+        reports = Reports("forwarder-ci-01", "srtla", "a" * 32, moblink=True)
+        reader = stream_status.Reader() if stream_status else None
+        seq = 0
+        at_ms = 0
+
+        def step(now, lines, *, labels=None, wrong=False):
+            nonlocal seq, at_ms
+            pages = reports.documents(now, 1700000000 + now, wrong, None, lines, labels)
+            status = self._assert_pages(
+                pages,
+                reader=reader,
+                at_ms=at_ms,
+                expected_seq=seq,
+                expected_boot=reports.boot,
+            )
+            seq += 1
+            at_ms += 2000
+            return status
+
+        # 1. Startup and registration grace for a new second line.
+        step(0, {"main": Line(True, 4096, 10), "second": Line(False, 0, 0)}, labels={"second": "cell-a"})
+        s_live = step(2, {"main": Line(True, 4096, 20), "second": Line(False, 0, 0)}, labels={"second": "cell-a"})
+        self.assertEqual(s_live["live"]["state"], "live")
+        self.assertEqual(checked(s_live, "second"), "unknown")
+        self.assertEqual(s_live["findings"], [])
+
+        # 2. Second line finishes registration, then fails and recovers.
+        s_up = step(4, {"main": Line(True, 4096, 30), "second": Line(True, 2500, 5)}, labels={"second": "cell-a"})
+        self.assertEqual(checked(s_up, "second"), "fine")
+        s_down = step(6, {"main": Line(True, 4096, 40), "second": Line(False, 0, 5)}, labels={"second": "cell-a"})
+        self.assertEqual(finding(s_down, UNAVAILABLE)["status"], "active")
+        self.assertIs(finding(s_down, UNAVAILABLE)["still_live"], True)
+        s_rec = step(8, {"main": Line(True, 4096, 50), "second": Line(True, 2500, 8)}, labels={"second": "cell-a"})
+        self.assertEqual(finding(s_rec, UNAVAILABLE)["status"], "cleared")
+
+        # 3. Dynamic registration change: a Moblink relay joins, fails past grace, then leaves.
+        step(10, {"main": Line(True, 4096, 60), "second": Line(True, 2500, 10), "relay-1": Line(False, 0, 0)})
+        step(14, {"main": Line(True, 4096, 70), "second": Line(True, 2500, 12), "relay-1": Line(False, 0, 0)})
+        s_rel_down = step(
+            16, {"main": Line(True, 4096, 80), "second": Line(True, 2500, 14), "relay-1": Line(False, 0, 0)}
+        )
+        self.assertTrue(
+            any(
+                f["code"] == UNAVAILABLE and f["subject"]["id"] == "relay-1" and f["status"] == "active"
+                for f in s_rel_down["findings"]
+            )
+        )
+        s_rel_gone = step(18, {"main": Line(True, 4096, 90), "second": Line(True, 2500, 16)})
+        self.assertTrue(
+            any(
+                f["code"] == UNAVAILABLE and f["subject"]["id"] == "relay-1" and f["status"] == "cleared"
+                for f in s_rel_gone["findings"]
+            )
+        )
+
+        # 4. Idle connected period (20 s continuous <= 1024 bit/s) with hysteresis and recovery.
+        acks = 100
+        for now in range(20, 42, 2):
+            acks += 10
+            s_idle = step(now, {"main": Line(True, 4096, acks), "second": Line(True, 512, 16)})
+        self.assertEqual(finding(s_idle, IDLE)["status"], "active")
+        self.assertEqual(
+            finding(step(42, {"main": Line(True, 4096, acks + 10), "second": Line(True, 1800, 16)}), IDLE)["status"],
+            "active",
+        )
+        self.assertEqual(
+            finding(step(44, {"main": Line(True, 4096, acks + 20), "second": Line(True, 2048, 20)}), IDLE)["status"],
+            "cleared",
+        )
+
+        # 5. Forwarding stall (ACKs freeze > 5 s) and recovery.
+        frozen = acks + 20
+        for now in (46, 48, 50, 52):
+            s_stall = step(now, {"main": Line(True, 4096, frozen), "second": Line(True, 2048, 20)})
+        self.assertEqual(s_stall["live"]["state"], "unknown")
+        self.assertEqual(finding(s_stall, STALLED)["status"], "active")
+        self.assertEqual(finding(s_stall, STALLED)["severity"], "warning")
+        s_resumed = step(54, {"main": Line(True, 4096, frozen + 15), "second": Line(True, 2048, 25)})
+        self.assertEqual(s_resumed["live"]["state"], "live")
+        self.assertEqual(finding(s_resumed, STALLED)["status"], "cleared")
+
+        # 6. Process restart with same source_id, fresh boot token and seq reset to 0.
+        restarted = Reports("forwarder-ci-01", "srtla", "a" * 32, moblink=True)
+        self.assertNotEqual(restarted.boot, reports.boot)
+        pages_restart = restarted.documents(0, 1700000056, False, None, {"main": Line(True, 4096, 1)})
+        self._assert_pages(
+            pages_restart,
+            reader=reader,
+            at_ms=at_ms,
+            expected_seq=0,
+            expected_boot=restarted.boot,
+        )
+        if reader is not None:
+            self.assertEqual(reader.view(at_ms)["restarts"], 1)
+
+    def test_published_files_and_state_sequence_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            env = {"STREAM_STATUS_ID": "forwarder-disk-01"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(metrics, "RUN", run_dir),
+                patch.object(metrics, "MODE", "srtla"),
+                patch.object(metrics.Handler, "token", None),
+                patch.object(metrics.Handler, "reports", None),
+                patch.object(metrics.Handler, "text", ""),
+            ):
+                reports, _ = metrics.report_settings()
+                stream = metrics.Stream()
+                reader = stream_status.Reader() if stream_status else None
+                (run_dir / "fixed").write_text("192.0.2.1 10\n")
+                (run_dir / "skipped").write_text("192.0.2.2 cell-a\n")
+                link = {"up": 1, "stall_gated": 0, "bitrate_bytes_per_second": 512}
+
+                for seq, acks in enumerate((10, 20, 30, 30, 30, 30, 45)):
+                    now = float(seq * 2)
+                    wall = 1700000000.0 + now
+                    answer = {"192.0.2.1": {**link, "srtla_ack_entries_total": acks}}
+                    with (
+                        patch.object(metrics, "links", return_value=answer),
+                        patch.object(metrics.time, "monotonic", return_value=now),
+                        patch.object(metrics.time, "time", return_value=wall),
+                    ):
+                        stream.page()
+                        metrics.publish(reports, stream)
+                    folder = run_dir / "status"
+                    pages = {
+                        name: json.loads((folder / name).read_text())
+                        for name in ("status.json", "state.json", "descriptor.json")
+                    }
+                    self._assert_pages(
+                        pages,
+                        reader=reader,
+                        at_ms=seq * 2000,
+                        expected_seq=seq,
+                        expected_boot=reports.boot,
+                    )
