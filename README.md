@@ -320,9 +320,14 @@ tests/lend-smoke.sh stream-forwarder:local
 tests/modes.sh
 ```
 
-Run `python3 -m unittest` for the report tests. To check the generated snapshots against the reference validator
-as well, install `jsonschema`, clone [stream-status](https://github.com/irl-commons/stream-status) alongside this
-repository and run `STREAM_STATUS_TOOLS=../stream-status/tools python3 -m unittest`.
+Run `python3 -m unittest` for the report tests. The `Stream status conformance` CI job checks emitted snapshots
+against a pinned commit of [stream-status](https://github.com/irl-commons/stream-status). To run that check locally,
+clone `stream-status` alongside this repository and run:
+
+```bash
+STREAM_STATUS_TOOLS=../stream-status/tools STREAM_STATUS_REQUIRE=1 \
+  uv run --locked --only-group conformance python3 -m unittest -v test_reports
+```
 
 A tag like `2026.12.18` publishes a version. `.github/workflows/release.yml` runs `release.sh`, which pushes both images
 by digest, runs the smoke test on them, collects the source files, then tags the images and makes the release.

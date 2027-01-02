@@ -12,6 +12,9 @@ check = [
   "shellcheck-py==0.12.0.1",
   "zizmor==1.33.1",
 ]
+conformance = [
+  "jsonschema==4.23.0",
+]
 
 [tool.uv]
 package = false
